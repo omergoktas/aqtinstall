@@ -35,26 +35,35 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Rocky Linux 9 and its Python, whose glibc 2.34 is RHEL 9's, so the
-          # program runs there and on every newer distribution. The image is
-          # named by its tag, so that each build takes Rocky's security updates.
-          # Its config sets no PATH, so the runner would give every step after
-          # the first addition to GITHUB_PATH that folder alone; the container
-          # gets the usual PATH itself.
+          # Rocky Linux 9.0, the first RHEL 9, named by its digest, with the
+          # packages of that release from Rocky's vault, whose glibc 2.34 is
+          # RHEL 9's, so the program runs on every RHEL 9 and every newer
+          # distribution: a newer Rocky 9 would put its own libgcc_s into the
+          # program, which calls _dl_find_object@GLIBC_2.35, which RHEL's glibc
+          # has only from 9.7 on. RHEL 9.0 has no Python 3.12, so the program is
+          # built with Astral's standalone build of it, checked by its SHA-256,
+          # which needs glibc 2.17. The image's config sets no PATH, so the
+          # runner would give every step after the first addition to
+          # GITHUB_PATH that folder alone; the container gets the usual PATH
+          # itself.
           - platform: linux-amd64
             os: ubuntu-22.04
             container:
-              # jactionlint ignore=unpinned-images
-              image: rockylinux/rockylinux:9
+              image: rockylinux/rockylinux:9.0@sha256:ae6a9dde882e4234324850d6fadf15c6a9cfc8a064052fd87530efe0f775dea2
               env:
                 PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            vault: '9.0'
+            python: https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16+20261026-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+            python-sha256: ce4f6d0a6cfdb3bed6e44c2f9affd85943c76a42e25ad3a259002f31d6fb8a20
           - platform: linux-arm64
             os: ubuntu-22.04-arm
             container:
-              # jactionlint ignore=unpinned-images
-              image: rockylinux/rockylinux:9
+              image: rockylinux/rockylinux:9.0@sha256:ae6a9dde882e4234324850d6fadf15c6a9cfc8a064052fd87530efe0f775dea2
               env:
                 PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            vault: '9.0'
+            python: https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16+20261026-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
+            python-sha256: bb4b6392670c5d3f93876996fcaa19858a4a413a0c7720144c18b0d6f1f0db2d
           - platform: macos-amd64
             os: macos-15-intel
           - platform: macos-arm64
@@ -71,15 +80,36 @@ jobs:
       PLATFORM: ${{ matrix.platform }}
     steps:
       # In the container, dnf brings what the actions need, git for the
-      # checkout, tar and gzip, and Rocky's Python 3.12, whose shared libpython
-      # PyInstaller packs, with binutils, whose objdump PyInstaller runs on
-      # Linux. A virtual environment makes that Python the `python` of the
-      # steps below.
-      - name: Give the container git and Rocky's Python
+      # checkout, tar and gzip, with binutils, whose objdump PyInstaller runs
+      # on Linux, from the release's vault: the image's own repository files
+      # name the newest release's repositories, so they are pointed at the
+      # vault first, and the step fails when another address stays active.
+      # Then the standalone Python 3.12, whose shared libpython PyInstaller
+      # packs, and a virtual environment makes it the `python` of the steps
+      # below.
+      - name: Give the container git and a Python 3.12
         if: matrix.container
+        env:
+          VAULT: ${{ matrix.vault }}
+          PYTHON_URL: ${{ matrix.python }}
+          PYTHON_SHA256: ${{ matrix.python-sha256 }}
         run: |
-          dnf install -y --setopt=install_weak_deps=False git tar gzip binutils python3.12 python3.12-pip
-          python3.12 -m venv "$RUNNER_TEMP/python"
+          repos=(/etc/yum.repos.d/rocky.repo /etc/yum.repos.d/rocky-extras.repo)
+          sed -i \
+            -e 's|^mirrorlist=|#mirrorlist=|' \
+            -e "s|^#\{0,1\}baseurl=http://dl.rockylinux.org/\$contentdir/\$releasever/|baseurl=https://dl.rockylinux.org/vault/rocky/$VAULT/|" \
+            "${repos[@]}"
+          if grep -h -e '^mirrorlist=' -e '^metalink=' -e '^baseurl=http://' "${repos[@]}"; then
+            echo "::error::An address other than the $VAULT vault is still active"
+            exit 1
+          fi
+          dnf install -y --setopt=install_weak_deps=False git tar gzip binutils
+          rpm -q glibc binutils
+          curl -fsSL -o "$RUNNER_TEMP/python.tar.gz" "$PYTHON_URL"
+          echo "$PYTHON_SHA256  $RUNNER_TEMP/python.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/standalone"
+          tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$RUNNER_TEMP/standalone"
+          "$RUNNER_TEMP/standalone/python/bin/python3.12" -m venv "$RUNNER_TEMP/python"
           echo "$RUNNER_TEMP/python/bin" >> "$GITHUB_PATH"
       # setuptools-scm takes the version from the tag, so the checkout needs
       # the tags.
