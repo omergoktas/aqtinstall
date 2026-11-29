@@ -13,6 +13,16 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v4.4.3`_ (29, Nov. 2026)
+=========================
+
+Changed
+-------
+- The Linux programs are built in Rocky Linux 9.0, the first RHEL 9, with the packages of that
+  release, and with Astral's standalone Python 3.12, so they run on every RHEL 9; a newer Rocky 9
+  puts its own libgcc_s into the program, which needs a function that RHEL's glibc has only from
+  9.7 on, _dl_find_object
+
 `v4.4.2`_ (29, Nov. 2026)
 =========================
 
@@ -646,7 +656,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.4.2...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.4.3...HEAD
+.. _v4.4.3: https://github.com/omergoktas/aqtinstall/compare/v4.4.2...v4.4.3
 .. _v4.4.2: https://github.com/omergoktas/aqtinstall/compare/v4.4.1...v4.4.2
 .. _v4.4.1: https://github.com/omergoktas/aqtinstall/compare/v4.4.0...v4.4.1
 .. _v4.4.0: https://github.com/omergoktas/aqtinstall/compare/v4.3.0...v4.4.0
