@@ -38,14 +38,23 @@ jobs:
           # Rocky Linux 9 and its Python, whose glibc 2.34 is RHEL 9's, so the
           # program runs there and on every newer distribution. The image is
           # named by its tag, so that each build takes Rocky's security updates.
+          # Its config sets no PATH, so the runner would give every step after
+          # the first addition to GITHUB_PATH that folder alone; the container
+          # gets the usual PATH itself.
           - platform: linux-amd64
             os: ubuntu-22.04
-            # jactionlint ignore=unpinned-images
-            container: rockylinux/rockylinux:9
+            container:
+              # jactionlint ignore=unpinned-images
+              image: rockylinux/rockylinux:9
+              env:
+                PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           - platform: linux-arm64
             os: ubuntu-22.04-arm
-            # jactionlint ignore=unpinned-images
-            container: rockylinux/rockylinux:9
+            container:
+              # jactionlint ignore=unpinned-images
+              image: rockylinux/rockylinux:9
+              env:
+                PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           - platform: macos-amd64
             os: macos-15-intel
           - platform: macos-arm64
