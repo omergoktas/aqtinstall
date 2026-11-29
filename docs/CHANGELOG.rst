@@ -13,6 +13,14 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v4.4.2`_ (29, Nov. 2026)
+=========================
+
+Changed
+-------
+- The Linux programs are built in Rocky Linux 9 with its own Python 3.12, so they run on glibc
+  2.34, RHEL 9's, and every newer one; built with Ubuntu 22.04's Python, they needed glibc 2.35
+
 `v4.4.1`_ (23, Nov. 2026)
 =========================
 
@@ -638,7 +646,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.4.1...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.4.2...HEAD
+.. _v4.4.2: https://github.com/omergoktas/aqtinstall/compare/v4.4.1...v4.4.2
 .. _v4.4.1: https://github.com/omergoktas/aqtinstall/compare/v4.4.0...v4.4.1
 .. _v4.4.0: https://github.com/omergoktas/aqtinstall/compare/v4.3.0...v4.4.0
 .. _v4.3.0: https://github.com/omergoktas/aqtinstall/compare/v4.2.0...v4.3.0

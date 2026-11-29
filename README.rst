@@ -10,7 +10,7 @@ Windows, each on AMD64 and ARM64, which needs no Python: ``aqt-linux-amd64``, ``
 .. code-block:: toml
 
     [tools."github:omergoktas/aqtinstall"]
-    version = "4.4.1"
+    version = "4.4.2"
     bin = "aqt"
 
     [tools."github:omergoktas/aqtinstall".platforms]
@@ -25,7 +25,7 @@ Or install a version by its tag from this repository, which needs Python and git
 
 .. code-block:: console
 
-    pipx install git+https://github.com/omergoktas/aqtinstall@v4.4.1
+    pipx install git+https://github.com/omergoktas/aqtinstall@v4.4.2
 
 What it has that aqtinstall 3.3 does not:
 
