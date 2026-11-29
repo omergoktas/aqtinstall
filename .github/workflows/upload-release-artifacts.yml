@@ -29,16 +29,23 @@ jobs:
   build:
     name: Build for ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Ubuntu 22.04's glibc 2.35, so the program runs on that release and later
+          # Rocky Linux 9 and its Python, whose glibc 2.34 is RHEL 9's, so the
+          # program runs there and on every newer distribution. The image is
+          # named by its tag, so that each build takes Rocky's security updates.
           - platform: linux-amd64
             os: ubuntu-22.04
+            # jactionlint ignore=unpinned-images
+            container: rockylinux/rockylinux:9
           - platform: linux-arm64
             os: ubuntu-22.04-arm
+            # jactionlint ignore=unpinned-images
+            container: rockylinux/rockylinux:9
           - platform: macos-amd64
             os: macos-15-intel
           - platform: macos-arm64
@@ -54,6 +61,17 @@ jobs:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       PLATFORM: ${{ matrix.platform }}
     steps:
+      # In the container, dnf brings what the actions need, git for the
+      # checkout, tar and gzip, and Rocky's Python 3.12, whose shared libpython
+      # PyInstaller packs, with binutils, whose objdump PyInstaller runs on
+      # Linux. A virtual environment makes that Python the `python` of the
+      # steps below.
+      - name: Give the container git and Rocky's Python
+        if: matrix.container
+        run: |
+          dnf install -y --setopt=install_weak_deps=False git tar gzip binutils python3.12 python3.12-pip
+          python3.12 -m venv "$RUNNER_TEMP/python"
+          echo "$RUNNER_TEMP/python/bin" >> "$GITHUB_PATH"
       # setuptools-scm takes the version from the tag, so the checkout needs
       # the tags.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,7 +79,13 @@ jobs:
           ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
+      # The container runs as root, and git reads no folder that another user
+      # owns, as the checkout's is, unless it is named safe.
+      - name: Let setuptools-scm read the checkout's tags
+        if: matrix.container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !matrix.container }}
         with:
           python-version: "3.12"
       # PyInstaller and what it brings come with their hashes; the package
