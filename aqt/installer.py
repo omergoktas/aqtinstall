@@ -551,6 +551,8 @@ class Cli:
 
             if not nopatch:
                 Updater.update(target_config, base_path, expect_desktop_archdir)
+            else:
+                Updater.patch_modules(target_config, base_path, expect_desktop_archdir)
 
             # If autodesktop is enabled and we need a desktop installation, do it first
             if should_autoinstall and autodesk_arch is not None:

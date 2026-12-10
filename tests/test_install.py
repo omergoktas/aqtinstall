@@ -1261,9 +1261,13 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                         filename_7z="qtwebengine-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z",
                         update_xml_name="extensions.qtwebengine.681.win64_msvc2022_64",
                         contents=(
-                            PatchedFile(filename="lib/Qt6WebEngineCore.prl", unpatched_content="... qtwebengine ...\n"),
+                            PatchedFile(
+                                filename="lib/Qt6WebEngineCore.prl",
+                                unpatched_content="QMAKE_PRL_LIBS = -LC:/Users/qt/work/install/lib\n",
+                                patched_content="QMAKE_PRL_LIBS = -L$$[QT_INSTALL_LIBS]\n",
+                            ),
                         ),
-                        should_install=False,
+                        should_install=True,
                         extract_target="@TargetDir@/6.8.1/msvc2022_64",
                     ),
                 ],
@@ -1406,9 +1410,13 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                         filename_7z="qtwebengine-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-ARM64.7z",
                         update_xml_name="extensions.qtwebengine.6100.win64_msvc2022_arm64_cross_compiled",
                         contents=(
-                            PatchedFile(filename="lib/Qt6WebEngineCore.prl", unpatched_content="... qtwebengine ...\n"),
+                            PatchedFile(
+                                filename="lib/Qt6WebEngineCore.prl",
+                                unpatched_content="QMAKE_PRL_LIBS = -LC:/Users/qt/work/install/lib\n",
+                                patched_content="QMAKE_PRL_LIBS = -L$$[QT_INSTALL_LIBS]\n",
+                            ),
                         ),
-                        should_install=False,
+                        should_install=True,
                         extract_target="@TargetDir@/6.10.0/msvc2022_arm64",
                     ),
                 ],
@@ -1431,6 +1439,7 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                 r"INFO    : Patching .*/6.10.0/msvc2022_arm64/bin/qmake6.bat\n"
                 r"INFO    : Patching .*/6.10.0/msvc2022_arm64/bin/qtpaths6.bat\n"
                 r"INFO    : Patching .*/6.10.0/msvc2022_arm64/bin/target_qt.conf\n"
+                r"INFO    : Patching .*/6.10.0/msvc2022_arm64/lib/Qt6WebEngineCore.prl\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
@@ -1469,9 +1478,13 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                         filename_7z="qtwebengine-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-ARM64.7z",
                         update_xml_name="extensions.qtwebengine.6100.win64_msvc2022_arm64",
                         contents=(
-                            PatchedFile(filename="lib/Qt6WebEngineCore.prl", unpatched_content="... qtwebengine ...\n"),
+                            PatchedFile(
+                                filename="lib/Qt6WebEngineCore.prl",
+                                unpatched_content="QMAKE_PRL_LIBS = -LC:/Users/qt/work/install/lib\n",
+                                patched_content="QMAKE_PRL_LIBS = -L$$[QT_INSTALL_LIBS]\n",
+                            ),
                         ),
-                        should_install=False,
+                        should_install=True,
                         extract_target="@TargetDir@/6.10.0/msvc2022_arm64",
                     ),
                 ],
