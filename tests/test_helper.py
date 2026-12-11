@@ -6,7 +6,6 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Dict
 from urllib.parse import urlparse
 
@@ -25,69 +24,6 @@ def load_default_settings(use_defaults: bool = True):
     """For each test, first load the default settings file, unless marked otherwise"""
     if use_defaults:
         helper.Settings.load_settings()
-
-
-@pytest.mark.parametrize(
-    "osarch, filename",
-    [
-        ("windows-x64", "qt-online-installer-windows-x64-online.exe"),
-        ("windows-arm64", "qt-online-installer-windows-arm64-online.exe"),
-        ("linux-x64", "qt-online-installer-linux-x64-online.run"),
-        ("linux-arm64", "qt-online-installer-linux-arm64-online.run"),
-        ("mac-x64", "qt-online-installer-macOS-x64-online.dmg"),
-        ("mac-arm64", "qt-online-installer-macOS-arm64-online.dmg"),
-        ("mac-x64", "qt-online-installer-macOS-universal.dmg"),
-        ("mac-arm64", "qt-online-installer-macOS-universal.dmg"),
-    ],
-)
-def test_qt_installer_name(monkeypatch, osarch, filename):
-    response = Response()
-    response.status_code = 200
-    response._content = (
-        f'<a href="../">Parent Directory</a><a href="{filename}">{filename}</a><a href="{filename}.mirrorlist">Details</a>'
-    ).encode()
-
-    def mock_get(url, timeout):
-        assert url == f"{Settings.baseurl}/official_releases/online_installers/"
-        assert timeout == Settings.response_timeout
-        return response
-
-    monkeypatch.setattr(requests, "get", mock_get)
-    monkeypatch.setattr(helper, "get_os_arch", lambda: osarch)
-    assert helper.get_qt_installer_name() == filename
-
-
-@pytest.mark.parametrize(
-    "error",
-    [requests.exceptions.ConnectionError("Offline"), requests.exceptions.Timeout("Timed out")],
-)
-def test_qt_installers_connection_error(monkeypatch, error):
-    def mock_get(*args, **kwargs):
-        raise error
-
-    monkeypatch.setattr(requests, "get", mock_get)
-    with pytest.raises(ArchiveConnectionError, match="Failed to fetch Qt installer listing") as exc:
-        helper.get_qt_installer_name()
-    assert exc.value.__cause__ is error
-
-
-def test_qt_installers_http_error(monkeypatch):
-    response = Response()
-    response.status_code = 503
-    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
-    with pytest.raises(ArchiveDownloadError, match="Failed to fetch Qt installer listing"):
-        helper.get_qt_installer_name()
-
-
-@pytest.mark.parametrize("listing", ["", '<a href="windows-x64.exe">windows-x64.exe</a>'])
-def test_qt_installer_missing(monkeypatch, listing):
-    response = Response()
-    response.status_code = 200
-    response._content = listing.encode()
-    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
-    monkeypatch.setattr(helper, "get_os_arch", lambda: "mac-arm64")
-    with pytest.raises(helper.ArchiveListError, match="No Qt installer found for mac-arm64"):
-        helper.get_qt_installer_name()
 
 
 def test_helper_altlink(monkeypatch):
@@ -270,41 +206,6 @@ def test_setup_logging_writes_the_log_file_where_asked(monkeypatch, tmp_path):
     helper.setup_logging()
     assert "a line for every handler" in log_file.read_text()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a new folder"]
-
-
-def test_official_installer_temp_folder_is_made_only_when_asked_for(monkeypatch, tmp_path):
-    monkeypatch.setattr(helper.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(helper.Settings, "_temp_dir", None)
-    # Load the settings as a new process does
-    monkeypatch.setattr(helper.Settings, "config", None)
-    helper.Settings._initialize()
-    helper.Settings.load_settings()
-    helper.Settings.qt_installer_cleanup()
-    assert list(tmp_path.iterdir()) == []
-
-    temp_path = Path(helper.Settings.qt_installer_temp_path)
-    assert temp_path.parent == tmp_path and temp_path.name.startswith("aqt-")
-    assert helper.Settings.qt_installer_temp_path == str(temp_path)
-    (temp_path / "installer.run").write_text("an installer")
-    helper.Settings.qt_installer_cleanup()
-    assert temp_path.is_dir() and list(temp_path.iterdir()) == []
-
-
-@pytest.mark.load_default_settings(False)
-def test_official_installer_temp_folder_from_the_settings(monkeypatch, tmp_path):
-    configured = tmp_path / "of my own"
-    configured.mkdir()
-    (configured / "notes.txt").write_text("the user's own file")
-    monkeypatch.setattr(helper.Settings, "_temp_dir", None)
-    monkeypatch.setattr(helper.Settings, "config", helper.MyConfigParser())
-    helper.Settings.config.read_dict({"qtofficial": {"temp_dir": str(configured)}})
-
-    temp_path = Path(helper.Settings.qt_installer_temp_path)
-    assert temp_path.parent == configured and temp_path.name.startswith("aqt-")
-    (temp_path / "installer.run").write_text("an installer")
-    helper.Settings.qt_installer_cleanup()
-    assert list(temp_path.iterdir()) == []
-    assert (configured / "notes.txt").read_text() == "the user's own file"
 
 
 def mocked_iter_content(chunk_size):

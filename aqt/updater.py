@@ -22,7 +22,6 @@
 # COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-import logging
 import os
 import re
 import stat
@@ -31,11 +30,8 @@ from logging import getLogger
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
 
-import patch_ng as patch
-
 from aqt.archives import TargetConfig
 from aqt.exceptions import UpdaterError
-from aqt.helper import Settings
 from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, SimpleSpec, Version
 
 dir_for_version = QtRepoProperty.dir_for_version
@@ -710,12 +706,3 @@ class Updater:
                 updater.patch_prl()
         except IOError as e:
             raise UpdaterError(f"Updater caused an IO error: {e}") from e
-
-    @classmethod
-    def patch_kde(cls, src_dir: str) -> None:
-        logger = logging.getLogger("aqt")
-        PATCH_URL_BASE = "https://raw.githubusercontent.com/miurahr/kde-qt-patch/main/patches/"
-        for p in Settings.kde_patches:
-            logger.info("Apply patch: " + p)
-            patchfile = patch.fromurl(PATCH_URL_BASE + p)
-            patchfile.apply(strip=True, root=os.path.join(src_dir, "qtbase"))

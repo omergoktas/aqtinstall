@@ -26,8 +26,6 @@
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 import itertools
-import operator
-import os
 import posixpath
 import re
 import secrets as random
@@ -66,9 +64,9 @@ class SimpleSpec(SemanticSimpleSpec):
             "https://python-semanticversion.readthedocs.io/en/latest/reference.html#semantic_version.SimpleSpec\n"
             "Examples:\n"
             '* "*": matches everything\n'
-            '* "5": matches every version with major=5\n'
-            '* "5.6": matches every version beginning with 5.6\n'
-            '* "5.*.3": matches versions with major=5 and patch=3'
+            '* "6": matches every version with major=6\n'
+            '* "6.12": matches every version beginning with 6.12\n'
+            '* "6.*.1": matches versions with major=6 and patch=1'
         )
 
 
@@ -249,25 +247,19 @@ def get_semantic_version(qt_ver: str, is_preview: bool) -> Optional[Version]:
 
 
 class ArchiveId:
-    CATEGORIES = ("tools", "qt")
+    CATEGORIES = ("qt",)
     HOSTS = ("windows", "windows_arm64", "mac", "linux", "linux_arm64", "all_os")
     TARGETS_FOR_HOST = {
-        "windows": ["android", "desktop", "winrt"],
+        "windows": ["android", "desktop"],
         "windows_arm64": ["desktop"],
         "mac": ["android", "desktop", "ios"],
         "linux": ["android", "desktop"],
         "linux_arm64": ["desktop"],
-        "all_os": ["wasm", "qt", "android"],
+        "all_os": ["wasm", "android"],
     }
     EXTENSIONS_REQUIRED_ANDROID_QT6 = {"x86_64", "x86", "armv7", "arm64_v8a"}
     EXTENSIONS_IOS_QT6_12 = {"device", "simulator_arm64", "simulator_x86_64"}
     EXTENSIONS_WIN_X64_QT6_11 = {"llvm_mingw", "mingw", "msvc2022_64", "msvc2022_arm64_cross_compiled"}
-    ALL_EXTENSIONS = {
-        "",
-        "wasm",
-        "src_doc_examples",
-        *EXTENSIONS_REQUIRED_ANDROID_QT6,
-    }
 
     def __init__(self, category: str, host: str, target: str):
         if category not in ArchiveId.CATEGORIES:
@@ -282,12 +274,6 @@ class ArchiveId:
 
     def is_preview(self) -> bool:
         return False
-
-    def is_qt(self) -> bool:
-        return self.category == "qt"
-
-    def is_tools(self) -> bool:
-        return self.category == "tools"
 
     def to_os_arch(self) -> str:
         if self.host == "all_os":
@@ -327,11 +313,6 @@ class ArchiveId:
             osarch=self.to_os_arch(),
         )
 
-    def to_ifw_url(self) -> str:
-        return "online/qtsdkrepository/{osarch}/ifw/".format(
-            osarch=self.to_os_arch(),
-        )
-
     def to_url(self) -> str:
         return "online/qtsdkrepository/{osarch}/{target}/".format(
             osarch=self.to_os_arch(),
@@ -341,8 +322,7 @@ class ArchiveId:
     def to_folder(self, version: Version, qt_version_no_dots: str, extension: Optional[str] = None) -> str:
         folderForVersion = f"{self.category}{version.major}_{qt_version_no_dots}"
         folderForVersionAndExtension = f"{folderForVersion}_{extension}" if extension else folderForVersion
-        # Split folder structure was introduced in 6.8 for everything except src/doc/examples
-        if version < Version("6.8.0") or (self.host == "all_os" and self.target == "qt"):
+        if version < Version("6.8.0"):
             return folderForVersionAndExtension
         else:
             return f"{folderForVersion}/{folderForVersionAndExtension}"
@@ -438,22 +418,6 @@ class TableMetadata(ABC):
         return [[name, *[content[key] for key in keys]] for name, content in sorted(self.table_data.items())]
 
 
-class ToolData(TableMetadata):
-    """A data class hold tool details."""
-
-    @property
-    def short_heading_keys(self) -> Iterable[str]:
-        return "Version", "ReleaseDate"
-
-    @property
-    def long_heading_keys(self) -> Iterable[str]:
-        return "Version", "ReleaseDate", "DisplayName", "Description"
-
-    @property
-    def name_heading(self) -> str:
-        return "Tool Variant Name"
-
-
 class ModuleData(TableMetadata):
     """A data class hold module details."""
 
@@ -493,10 +457,7 @@ class QtRepoProperty:
         elif arch.startswith("win32_mingw"):
             return arch[6:] + "_32"
         elif arch.startswith("win"):
-            m = re.match(r"win\d{2}_(?P<msvc>msvc\d{4})_(?P<winrt>winrt_x\d{2})", arch)
-            if m:
-                return f"{m.group('winrt')}_{m.group('msvc')}"
-            elif arch.endswith("_cross_compiled"):
+            if arch.endswith("_cross_compiled"):
                 return arch[6:-15]
             else:
                 return arch[6:]
@@ -543,12 +504,6 @@ class QtRepoProperty:
                 host, arch = "windows", f"win{'64' if msvc.group('bits') else '32'}_{dir_name}"
             elif dir_name.startswith("wasm_"):
                 host = own_host
-        elif target == "winrt":
-            winrt = re.fullmatch(r"winrt_(?P<winrt>x\d{2})_(?P<msvc>msvc\d{4})", dir_name)
-            if winrt:
-                host, arch = "windows", f"win64_{winrt.group('msvc')}_winrt_{winrt.group('winrt')}"
-            elif re.fullmatch(r"msvc\d{4}_winrt_\w+", dir_name):
-                host, arch = "windows", f"win64_{dir_name}"
         elif target == "android" and (dir_name == "android" or dir_name.startswith("android_")):
             host = "all_os" if version >= Version("6.7.0") else own_host
         elif target == "ios" and (dir_name == "ios" or dir_name.startswith("ios_")):
@@ -710,25 +665,12 @@ class QtRepoProperty:
             return {"qtwebengine": Version("6.12.0"), "qtpdf": Version("6.12.0")}
         return {}
 
-    @staticmethod
-    def sde_ext(version: Version) -> str:
-        if version >= Version("6.8.0"):
-            if os.linesep == "\r\n":
-                return "windows_line_endings_src"
-            else:
-                return "unix_line_endings_src"
-        else:
-            return "src_doc_examples"
-
 
 class MetadataFactory:
     """Retrieve metadata of Qt variations, versions, and descriptions from Qt site."""
 
-    Metadata = Union[List[str], Versions, ToolData, ModuleData]
+    Metadata = Union[List[str], Versions, ModuleData]
     Action = Callable[[], Metadata]
-    SrcDocExamplesQuery = NamedTuple(
-        "SrcDocExamplesQuery", [("cmd_type", str), ("version", Version), ("is_modules_query", bool)]
-    )
     ModulesQuery = NamedTuple("ModulesQuery", [("version_str", str), ("arch", str)])
 
     def __init__(
@@ -741,8 +683,6 @@ class MetadataFactory:
         modules_query: Optional[ModulesQuery] = None,
         architectures_ver: Optional[str] = None,
         archives_query: Optional[List[str]] = None,
-        src_doc_examples_query: Optional[SrcDocExamplesQuery] = None,
-        tool_name: Optional[str] = None,
         is_long_listing: bool = False,
     ):
         """
@@ -755,32 +695,16 @@ class MetadataFactory:
         :param modules_query:       [Version of Qt, architecture] for which to list modules
         :param architectures_ver:   Version of Qt for which to list architectures
         :param archives_query:      [Qt_Version, architecture, *module_names]: used to print list of archives
-        :param tool_name:           Name of a tool, without architecture, ie "tools_qtcreator" or "tools_ifw"
-        :param is_long_listing:     If true, long listing is used for tools output
+        :param is_long_listing:     If true, long listing is used for module output
         """
         self.logger = getLogger("aqt.metadata")
         self.archive_id = archive_id
         self.spec = spec
         self.base_url = base_url or Settings.baseurl
 
-        if archive_id.is_tools():
-            if tool_name is not None:
-                if not tool_name.startswith("tools_") and tool_name != "sdktool":
-                    _tool_name = f"tools_{tool_name}"
-                else:
-                    _tool_name = tool_name
-                if is_long_listing:
-                    self.request_type = "tool long listing"
-                    self._action: MetadataFactory.Action = lambda: self.fetch_tool_long_listing(_tool_name)
-                else:
-                    self.request_type = "tool variant names"
-                    self._action = lambda: self.fetch_tool_modules(_tool_name)
-            else:
-                self.request_type = "tools"
-                self._action = self.fetch_tools
-        elif is_latest_version:
+        if is_latest_version:
             self.request_type = "latest version"
-            self._action = lambda: Versions(self.fetch_latest_version(ext=""))
+            self._action: MetadataFactory.Action = lambda: Versions(self.fetch_latest_version(ext=""))
         elif modules_query is not None:
             version, arch = modules_query.version_str, modules_query.arch
             if is_long_listing:
@@ -799,14 +723,6 @@ class MetadataFactory:
             self.request_type = "archives for modules" if len(archives_query) > 2 else "archives for qt"
             version, arch, modules = archives_query[0], archives_query[1], archives_query[2:]
             self._action = lambda: self.fetch_archives(self._to_version(version, arch), arch, modules)
-        elif src_doc_examples_query is not None:
-            q: MetadataFactory.SrcDocExamplesQuery = src_doc_examples_query
-            if q.is_modules_query:
-                self.request_type = f"modules for {q.cmd_type}"
-                self._action = lambda: self.fetch_modules_sde(q.cmd_type, q.version)
-            else:
-                self.request_type = f"archives for {q.cmd_type}"
-                self._action = lambda: self.fetch_archives_sde(q.cmd_type, q.version)
         else:
             self.request_type = "versions"
             self._action = self.fetch_versions
@@ -867,45 +783,6 @@ class MetadataFactory:
     def fetch_extensions(self) -> List[str]:
         html_doc = self.fetch_http(self.archive_id.to_extension_url(), False)
         return list(self.iterate_folders(html_doc, self.base_url))
-
-    def fetch_tools(self) -> List[str]:
-        html_doc = self.fetch_http(self.archive_id.to_url(), False)
-        return list(self.iterate_folders(html_doc, self.base_url, filter_category="tools"))
-
-    def fetch_tool_modules(self, tool_name: str) -> List[str]:
-        tool_data = self._fetch_module_metadata(tool_name)
-        return list(tool_data.keys())
-
-    def fetch_tool_by_simple_spec(self, tool_name: str, simple_spec: SimpleSpec) -> Optional[Dict[str, str]]:
-        # Get data for all the tool modules
-        all_tools_data = self._fetch_module_metadata(tool_name)
-        return self.choose_highest_version_in_spec(all_tools_data, simple_spec)
-
-    def fetch_tool_long_listing(self, tool_name: str) -> ToolData:
-        return ToolData(self._fetch_module_metadata(tool_name))
-
-    @staticmethod
-    def choose_highest_version_in_spec(
-        all_tools_data: Dict[str, Dict[str, str]], simple_spec: SimpleSpec
-    ) -> Optional[Dict[str, str]]:
-        # Get versions of all modules. Fail if version cannot be determined.
-        try:
-            tools_versions = [
-                (name, tool_data, Version.permissive(tool_data["Version"])) for name, tool_data in all_tools_data.items()
-            ]
-        except ValueError:
-            return None
-
-        # Remove items that don't conform to simple_spec
-        tools_versions = [tool_item for tool_item in tools_versions if tool_item[2] in simple_spec]
-
-        try:
-            # Return the conforming item with the highest version.
-            # If there are multiple items with the same version, the result will not be predictable.
-            return max(tools_versions, key=operator.itemgetter(2))[1]
-        except ValueError:
-            # There were no tools that fit the simple_spec
-            return None
 
     def _to_version(self, qt_ver: str, arch: Optional[str]) -> Version:
         """
@@ -970,8 +847,6 @@ class MetadataFactory:
                 if not folder:
                     continue
                 if folder.startswith(filter_category):
-                    yield folder
-                if filter_category == "tools" and folder == "sdktool":
                     yield folder
         except Exception as e:
             raise ArchiveConnectionError(
@@ -1041,26 +916,12 @@ class MetadataFactory:
         return f"{version.major}{version.minor}{patch}"
 
     def _fetch_module_metadata(self, folder: str, predicate: Optional[Callable[[Element], bool]] = None):
-        # For IFW, variants live under 'ifw/<variant>'.
-        if folder == "tools_ifw":
-            html_doc = self.fetch_http(self.archive_id.to_ifw_url(), False)
-            folders = list(self.iterate_folders(html_doc, self.base_url, filter_category="tools_ifw_"))
-            to_url = self.archive_id.to_ifw_url
-        else:
-            folders = [folder]
-            to_url = self.archive_id.to_url
-
-        result: Dict[str, Dict[str, str]] = {}
-        for folder in folders:
-            rest_of_url = posixpath.join(to_url(), folder, "Updates.xml")
-            xml = self.fetch_http(rest_of_url) if not Settings.ignore_hash else self.fetch_http(rest_of_url, False)
-            result.update(
-                xml_to_modules(
-                    xml,
-                    predicate=predicate if predicate else MetadataFactory._has_nonempty_downloads,
-                )
-            )
-        return result
+        rest_of_url = posixpath.join(self.archive_id.to_url(), folder, "Updates.xml")
+        xml = self.fetch_http(rest_of_url) if not Settings.ignore_hash else self.fetch_http(rest_of_url, False)
+        return xml_to_modules(
+            xml,
+            predicate=predicate if predicate else MetadataFactory._has_nonempty_downloads,
+        )
 
     def _fetch_extension_metadata(self, url: str, predicate: Optional[Callable[[Element], bool]] = None):
         rest_of_url = posixpath.join(url, "Updates.xml")
@@ -1177,36 +1038,8 @@ class MetadataFactory:
         m.update(self._fetch_listing_extensions(version, arch))
         return ModuleData(m)
 
-    def fetch_modules_sde(self, cmd_type: str, version: Version) -> List[str]:
-        """Returns list of modules for src/doc/examples"""
-        assert cmd_type in ("doc", "examples") and self.archive_id.target in (
-            "desktop",
-            "qt",
-        ), "Internal misuse of fetch_modules_sde"
-        qt_ver_str = self._get_qt_version_str(version)
-        modules_meta = self._fetch_module_metadata(
-            self.archive_id.to_folder(version, qt_ver_str, QtRepoProperty.sde_ext(version))
-        )
-        # pattern: Match all names "qt.qt5.12345.doc.(\w+)
-        pattern = re.compile(r"^qt\.(qt" + str(version.major) + r"\.)?" + qt_ver_str + r"\." + cmd_type + r"\.(.+)$")
-
-        modules: List[str] = []
-        for name in modules_meta:
-            _match = pattern.match(name)
-            if _match:
-                modules.append(_match.group(2))
-        return modules
-
-    def fetch_archives_sde(self, cmd_type: str, version: Version) -> List[str]:
-        """Returns list of archives for src/doc/examples"""
-        assert cmd_type in ("src", "doc", "examples") and self.archive_id.target in (
-            "desktop",
-            "qt",
-        ), "Internal misuse of fetch_archives_sde"
-        return self.fetch_archives(version, cmd_type, [], is_sde=True)
-
-    def fetch_archives(self, version: Version, arch: str, modules: List[str], is_sde: bool = False) -> List[str]:
-        extension = QtRepoProperty.sde_ext(version) if is_sde else QtRepoProperty.extension_for_arch(arch, version)
+    def fetch_archives(self, version: Version, arch: str, modules: List[str]) -> List[str]:
+        extension = QtRepoProperty.extension_for_arch(arch, version)
         qt_version_str = self._get_qt_version_str(version)
         nonempty = MetadataFactory._has_nonempty_downloads
 
@@ -1276,14 +1109,11 @@ class MetadataFactory:
 def suggested_follow_up(meta: MetadataFactory) -> List[str]:
     """Makes an informed guess at what the user got wrong, in the event of an error."""
     msg = []
-    list_cmd = "list-tool" if meta.archive_id.is_tools() else "list-qt"
-    base_cmd = "aqt {0} {1.host} {1.target}".format(list_cmd, meta.archive_id)
+    base_cmd = "aqt list-qt {0.host} {0.target}".format(meta.archive_id)
     versions_msg = f"Please use '{base_cmd}' to show versions of Qt available."
     arches_msg = f"Please use '{base_cmd} --arch <QT_VERSION>' to show architectures available."
 
-    if meta.archive_id.is_tools() and meta.request_type == "tool variant names":
-        msg.append(f"Please use '{base_cmd}' to check what tools are available.")
-    elif meta.spec is not None:
+    if meta.spec is not None:
         msg.append(
             f"Please use '{base_cmd}' to check that versions of {meta.archive_id.category} "
             f"exist within the spec '{meta.spec}'."
@@ -1317,8 +1147,6 @@ def show_list(meta: MetadataFactory):
                 print(format(output, "{:T}"))
             else:
                 print("{0:{1}t}".format(output, width))
-        elif meta.archive_id.is_tools():
-            print(*output, sep="\n")
         else:
             print(*output, sep=" ")
     except (ArchiveDownloadError, ArchiveConnectionError) as e:

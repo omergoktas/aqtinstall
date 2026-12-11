@@ -35,8 +35,7 @@ def test_cli_help(capsys):
         ("windows", "desktop", "wasm_32", "5", Version("5.15.2"), False),
         ("windows", "desktop", "wasm_32", "<5.14.5", Version("5.14.2"), False),
         ("windows", "desktop", "mingw32", "6.0", Version("6.0.3"), False),
-        ("windows", "winrt", "mingw32", "6", None, False),
-        ("windows", "winrt", "mingw32", "bad spec", None, True),
+        ("windows", "desktop", "mingw32", "bad spec", None, True),
         ("windows", "android", "android_x86", "6", Version("6.1.0"), False),
         ("windows", "desktop", "android_x86", "6", Version("6.5.0"), False),  # does not validate arch
         ("windows", "desktop", "android_fake", "6", Version("6.5.0"), False),  # does not validate arch
@@ -84,7 +83,7 @@ def test_cli_invalid_version(capsys, invalid_version):
     matcher = re.compile(
         #  r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
         r"(.*\n)*"
-        r"ERROR   :.*Invalid version: '" + invalid_version + r"'! Please use the form '5\.X\.Y'\.\n.*"
+        r"ERROR   :.*Invalid version: '" + invalid_version + r"'! Please use the form '6\.X\.Y'\.\n.*"
     )
 
     for cmd in (("list-qt", "mac", "desktop", "--arch", invalid_version),):
@@ -185,11 +184,6 @@ def test_set_arch(arch: Optional[str], host: str, target: str, version: str, exp
             "Options `--archives` and `--noarchives` are mutually exclusive.",
             False,
         ),
-        (
-            "install-src mac ios 6.2.0 --kde",
-            "KDE patch: unsupported version!!",
-            False,
-        ),
     ),
 )
 def test_cli_input_errors(capsys, cmd, expect_msg, should_show_help):
@@ -202,34 +196,6 @@ def test_cli_input_errors(capsys, cmd, expect_msg, should_show_help):
     else:
         assert out == ""
     assert err.rstrip().endswith(expect_msg)
-
-
-@pytest.mark.parametrize(
-    "cmd, expect_err",
-    (
-        (
-            "list-qt mac --extension wasm",
-            "WARNING : The parameter 'extension' with value 'wasm' is deprecated "
-            "and marked for removal in a future version of aqt.\n"
-            "In the future, please omit this parameter.\n"
-            "WARNING : The '--extension' flag will be ignored.\n",
-        ),
-        (
-            "list-qt mac desktop --extensions 6.2.0",
-            "WARNING : The parameter 'extensions' with value '6.2.0' is deprecated "
-            "and marked for removal in a future version of aqt.\n"
-            "In the future, please omit this parameter.\n"
-            "WARNING : The '--extensions' flag will always return an empty list, "
-            "because there are no useful arguments for the '--extension' flag.\n",
-        ),
-    ),
-)
-def test_cli_list_qt_deprecated_flags(capsys, cmd: str, expect_err: str):
-    cli = Cli()
-    cli._setup_settings()
-    assert 0 == cli.run(cmd.split())
-    out, err = capsys.readouterr()
-    assert err == expect_err
 
 
 def test_cli_unexpected_error(monkeypatch, capsys):
@@ -246,68 +212,9 @@ def test_cli_unexpected_error(monkeypatch, capsys):
     assert err.rstrip().endswith(
         "===========================PLEASE FILE A BUG REPORT===========================\n"
         "You have discovered a bug in aqt.\n"
-        "Please file a bug report at https://github.com/miurahr/aqtinstall/issues\n"
+        "Please file a bug report at https://github.com/omergoktas/aqtinstall/issues\n"
         "Please remember to include a copy of this program's output in your report."
     )
-
-
-@pytest.mark.parametrize("external_tool_exists", (True, False))
-def test_set_7zip_checks_external_tool_when_specified(monkeypatch, capsys, external_tool_exists: bool):
-    cli = Cli()
-    cli._setup_settings()
-    external = "my_7z_extractor"
-
-    def mock_subprocess_run(args, **kwargs):
-        assert args[0] == external
-        if not external_tool_exists:
-            raise FileNotFoundError()
-
-    monkeypatch.setattr("aqt.installer.subprocess.run", mock_subprocess_run)
-    monkeypatch.setattr("aqt.installer.EXT7Z", False)
-    if external_tool_exists:
-        assert external == cli._set_sevenzip(external)
-    else:
-        with pytest.raises(CliInputError) as err:
-            cli._set_sevenzip(external)
-        assert format(err.value) == format(f"Specified 7zip command executable does not exist: '{external}'")
-    assert capsys.readouterr()[1] == ""
-
-
-@pytest.mark.parametrize("fallback_exists", (True, False))
-def test_set_7zip_uses_fallback_when_py7zr_missing(monkeypatch, capsys, fallback_exists: bool):
-    cli = Cli()
-    cli._setup_settings()
-    external, fallback = None, Settings.zipcmd
-
-    def mock_subprocess_run(args, **kwargs):
-        assert args[0] == fallback
-        if not fallback_exists:
-            raise FileNotFoundError()
-
-    monkeypatch.setattr("aqt.installer.subprocess.run", mock_subprocess_run)
-    monkeypatch.setattr("aqt.installer.EXT7Z", True)
-    if fallback_exists:
-        assert fallback == cli._set_sevenzip(external)
-    else:
-        with pytest.raises(CliInputError) as err:
-            cli._set_sevenzip(external)
-        assert format(err.value) == format(f"Fallback 7zip command executable does not exist: '{fallback}'")
-    assert f"Falling back to '{fallback}'" in capsys.readouterr()[1]
-
-
-@pytest.mark.parametrize("fallback_exists", (True, False))
-def test_set_7zip_chooses_p7zr_when_ext_missing(monkeypatch, capsys, fallback_exists: bool):
-    cli = Cli()
-    cli._setup_settings()
-    external = None
-
-    def mock_subprocess_run(args, **kwargs):
-        assert False, "Should not try to run anything"
-
-    monkeypatch.setattr("aqt.installer.subprocess.run", mock_subprocess_run)
-    monkeypatch.setattr("aqt.installer.EXT7Z", False)
-    assert cli._set_sevenzip(external) is None
-    assert capsys.readouterr()[1] == ""
 
 
 @pytest.mark.parametrize(
@@ -334,142 +241,74 @@ def test_cli_choose_archive_dest(
 
 
 @pytest.mark.parametrize(
-    "host, target, arch, is_auto, mocked_arches, existing_arch_dirs, expect",
+    "host, target, arch, mocked_arches, existing_arch_dirs, expect",
     (
         (  # not installed
             "windows",
             "android",
             "android_armv7",
-            False,
             ["win64_mingw99"],
             ["not_mingw"],
-            {"install": None, "instruct": "win64_mingw99", "use_dir": "mingw99_64"},
+            {"instruct": "win64_mingw99", "use_dir": "mingw99_64"},
         ),
         (  # Alt Desktop Qt already installed
             "windows",
             "android",
             "android_armv7",
-            False,
             ["win64_mingw99"],
             ["mingw128_32"],
-            {"install": None, "instruct": None, "use_dir": "mingw128_32"},
-        ),
-        # not installed
-        (
-            "linux",
-            "android",
-            "android_armv7",
-            False,
-            [],
-            ["gcc_32"],
-            {"install": None, "instruct": "gcc_64", "use_dir": "gcc_64"},
-        ),
-        (  # Desktop Qt already installed
-            "linux",
-            "android",
-            "android_armv7",
-            False,
-            [],
-            ["gcc_64"],
-            {"install": None, "instruct": None, "use_dir": "gcc_64"},
+            {"instruct": None, "use_dir": "mingw128_32"},
         ),
         (  # not installed
-            "windows",
-            "android",
-            "android_armv7",
-            True,
-            ["win64_mingw99"],
-            ["not_mingw"],
-            {"install": "win64_mingw99", "instruct": None, "use_dir": "mingw99_64"},
-        ),
-        (  # Alt Desktop Qt already installed
-            "windows",
-            "android",
-            "android_armv7",
-            True,
-            ["win64_mingw99"],
-            ["mingw128_32"],
-            {"install": None, "instruct": None, "use_dir": "mingw128_32"},
-        ),
-        # not installed
-        (
             "linux",
             "android",
             "android_armv7",
-            True,
             [],
             ["gcc_32"],
-            {"install": "gcc_64", "instruct": None, "use_dir": "gcc_64"},
+            {"instruct": "gcc_64", "use_dir": "gcc_64"},
         ),
         (  # Desktop Qt already installed
             "linux",
             "android",
             "android_armv7",
-            True,
             [],
             ["gcc_64"],
-            {"install": None, "instruct": None, "use_dir": "gcc_64"},
+            {"instruct": None, "use_dir": "gcc_64"},
         ),
-        (  # MSVC arm64 with --autodesktop: should install min64_msvc2019_64
+        (  # MSVC arm64: points to msvc2019_64
             "windows",
             "desktop",
             "win64_msvc2019_arm64",
-            True,
             ["win64_mingw", "win64_msvc2019_64", "win64_msvc2019_arm64", "wasm_singlethread", "wasm_multithread"],
             ["mingw128_32"],
-            {"install": "win64_msvc2019_64", "instruct": None, "use_dir": "msvc2019_64"},
+            {"instruct": "win64_msvc2019_64", "use_dir": "msvc2019_64"},
         ),
-        (  # MSVC arm64 without --autodesktop: should point to min64_msvc2019_64
+        (  # MSVC arm64 with correct target already installed
             "windows",
             "desktop",
             "win64_msvc2019_arm64",
-            False,
-            ["win64_mingw", "win64_msvc2019_64", "win64_msvc2019_arm64", "wasm_singlethread", "wasm_multithread"],
-            ["mingw128_32"],
-            {"install": None, "instruct": "win64_msvc2019_64", "use_dir": "msvc2019_64"},
-        ),
-        (  # MSVC arm64 without --autodesktop, with correct target already installed
-            "windows",
-            "desktop",
-            "win64_msvc2019_arm64",
-            False,
             ["win64_mingw", "win64_msvc2019_64", "win64_msvc2019_arm64", "wasm_singlethread", "wasm_multithread"],
             ["msvc2019_64"],
-            {"install": None, "instruct": None, "use_dir": "msvc2019_64"},
-        ),
-        (  # MSVC arm64 without --autodesktop, with wrong target already installed
-            "windows",
-            "desktop",
-            "win64_msvc2019_arm64",
-            False,
-            ["win64_mingw", "win64_msvc2019_64", "win64_msvc2019_arm64", "wasm_singlethread", "wasm_multithread"],
-            ["mingw128_32"],
-            {"install": None, "instruct": "win64_msvc2019_64", "use_dir": "msvc2019_64"},
+            {"instruct": None, "use_dir": "msvc2019_64"},
         ),
     ),
 )
-def test_get_autodesktop_dir_and_arch_non_android(
+def test_get_host_desktop_archdir(
     monkeypatch,
     capsys,
     host: str,
     target: str,
     arch: str,
-    is_auto: bool,
     mocked_arches: List[str],
     existing_arch_dirs: List[str],
-    expect: Dict[str, str],
+    expect: Dict[str, Optional[str]],
 ):
-    """
-    Updated to handle version parsing and directory validation issues.
-    """
     monkeypatch.setattr(MetadataFactory, "fetch_arches", lambda *args: mocked_arches)
     monkeypatch.setattr(Cli, "run", lambda *args: 0)
 
     version = "6.2.3"
     cli = Cli()
     cli._setup_settings()
-
-    flavor = "MSVC Arm64" if arch == "win64_msvc2019_arm64" else target
 
     with TemporaryDirectory() as temp_dir:
         base_dir = Path(temp_dir)
@@ -478,32 +317,22 @@ def test_get_autodesktop_dir_and_arch_non_android(
             qmake.parent.mkdir(parents=True, exist_ok=True)
             qmake.write_text("exe file")
 
-        autodesktop_arch_dir, autodesktop_arch_to_install = cli._get_autodesktop_dir_and_arch(
-            is_auto, host, target, base_dir, Version(version), arch
-        )
+        host_arch_dir = cli._get_host_desktop_archdir(host, target, base_dir, Version(version), arch)
 
-        # Validate directory choice and installation instructions
-        assert autodesktop_arch_dir == expect["use_dir"], f"Expected: {expect['use_dir']}, Got: {autodesktop_arch_dir}"
+        assert host_arch_dir == expect["use_dir"], f"Expected: {expect['use_dir']}, Got: {host_arch_dir}"
 
         out, err = capsys.readouterr()
-        err_lines = [line for line in err.strip().split("\n") if line]  # Remove empty lines
+        err_lines = [line for line in err.strip().split("\n") if line]
 
-        qmake = base_dir / version / expect["use_dir"] / f"bin/qmake{'.exe' if host == 'windows' else ''}"
-        is_installed = qmake.exists()
-
-        if is_installed:
+        qmake = base_dir / version / str(expect["use_dir"]) / f"bin/qmake{'.exe' if host == 'windows' else ''}"
+        if qmake.exists():
             assert any("Found installed" in line for line in err_lines), "Expected 'Found installed' message."
-        elif expect["install"]:
-            assert any(f"You are installing the {flavor} version of Qt" in line for line in err_lines), (
-                "Expected autodesktop install message."
-            )
         elif expect["instruct"]:
             assert any("You can install" in line for line in err_lines), "Expected install instruction message."
 
 
 @pytest.mark.parametrize("installed", (True, False))
-def test_get_autodesktop_dir_and_arch_host_folder(monkeypatch, capsys, installed: bool):
-    # The named desktop Qt is used, though a MinGW build is installed, and no server is asked for a default
+def test_get_host_desktop_archdir_host_folder(monkeypatch, capsys, installed: bool):
     def no_server(*args, **kwargs):
         raise AssertionError("a server was asked for the default desktop Qt")
 
@@ -519,10 +348,10 @@ def test_get_autodesktop_dir_and_arch_host_folder(monkeypatch, capsys, installed
             msvc_qmake = base_dir / "6.12.0" / "msvc2022_arm64" / "bin" / "qmake.exe"
             msvc_qmake.parent.mkdir(parents=True)
             msvc_qmake.write_text("exe file")
-        result = cli._get_autodesktop_dir_and_arch(
-            False, "windows", "android", base_dir, Version("6.12.0"), "android_arm64_v8a", "msvc2022_arm64"
+        result = cli._get_host_desktop_archdir(
+            "windows", "android", base_dir, Version("6.12.0"), "android_arm64_v8a", "msvc2022_arm64"
         )
-    assert result == ("msvc2022_arm64", None)
+    assert result == "msvc2022_arm64"
     err = capsys.readouterr()[1]
     if installed:
         assert "Using the desktop Qt at" in err
@@ -530,21 +359,17 @@ def test_get_autodesktop_dir_and_arch_host_folder(monkeypatch, capsys, installed
         assert "The desktop Qt that `--host-folder` names is not installed" in err
 
 
-def test_get_autodesktop_dir_and_arch_host_folder_desktop(capsys):
-    # A desktop build needs no desktop Qt, so the option only gets a warning
+def test_get_host_desktop_archdir_host_folder_desktop(capsys):
     cli = Cli()
     cli._setup_settings()
-    result = cli._get_autodesktop_dir_and_arch(
-        False, "linux", "desktop", Path("."), Version("6.12.0"), "linux_gcc_64", "gcc_64"
-    )
-    assert result == (None, None)
+    result = cli._get_host_desktop_archdir("linux", "desktop", Path("."), Version("6.12.0"), "linux_gcc_64", "gcc_64")
+    assert result is None
     assert "Option `--host-folder` has no effect" in capsys.readouterr()[1]
 
 
 @pytest.mark.parametrize(
     "extra, message",
     (
-        (["--host-folder", "msvc2022_arm64", "--autodesktop"], "mutually exclusive"),
         (["--host-folder", "../msvc2022_arm64"], "takes the name of a Qt build's folder"),
         (["--host-folder", ".."], "takes the name of a Qt build's folder"),
     ),
@@ -579,7 +404,6 @@ def test_cli_install_qt_host_folder_errors(monkeypatch, capsys, extra: List[str]
     ),
 )
 def test_cli_install_qt_by_folder(monkeypatch, capsys, folder: str, target: str, expected):
-    # The repository is asked for the build by its host and architecture, as the old form names them
     asked = []
 
     def stop(os_name, target, version, arch, **kwargs):
@@ -587,14 +411,12 @@ def test_cli_install_qt_by_folder(monkeypatch, capsys, folder: str, target: str,
         raise CliInputError("stopped before downloading")
 
     monkeypatch.setattr("aqt.installer.QtArchives", stop)
-    # On Windows, the desktop Qt that a mobile Qt needs is looked up on a server
-    monkeypatch.setattr(Cli, "_get_autodesktop_dir_and_arch", lambda *args: (None, None))
+    monkeypatch.setattr(Cli, "_get_host_desktop_archdir", lambda *args: None)
     cli = Cli()
     cli._setup_settings()
     assert cli.run(["install-qt", folder, target, "6.12.0", "-m", "qtimageformats"]) == 1
     assert asked == [expected]
     assert capsys.readouterr()[1].rstrip().endswith("stopped before downloading")
-    # The old form asks for the same
     assert cli.run(["install-qt", expected[0], target, "6.12.0", expected[2]]) == 1
     assert asked == [expected, expected]
 
@@ -608,11 +430,6 @@ def test_cli_install_qt_by_folder(monkeypatch, capsys, folder: str, target: str,
             "Leave out 'linux_gcc_arm64', or give a host in place of the folder.",
         ),
         (
-            "uninstall-qt gcc_arm64 desktop 6.12.0 linux_gcc_arm64",
-            "The Qt folder 'gcc_arm64' names the architecture already. "
-            "Leave out 'linux_gcc_arm64', or give a host in place of the folder.",
-        ),
-        (
             "install-qt gcc_arm64 desktop 6.12",
             "A Qt folder belongs to one version of Qt, so give the version in full, such as 6.12.0, in place of '6.12'.",
         ),
@@ -620,11 +437,6 @@ def test_cli_install_qt_by_folder(monkeypatch, capsys, folder: str, target: str,
             "install-qt gcc_arm64 android 6.12.0",
             "'gcc_arm64' is neither a host (linux, linux_arm64, mac, windows, windows_arm64, all_os) "
             "nor the folder of a Qt 6.12.0 build for the target android.",
-        ),
-        (
-            "uninstall-qt android_x86 desktop 6.12.0",
-            "'android_x86' is neither a host (linux, linux_arm64, mac, windows, windows_arm64, all_os) "
-            "nor the folder of a Qt 6.12.0 build for the target desktop.",
         ),
         (
             "install-qt ios desktop 6.12.0",

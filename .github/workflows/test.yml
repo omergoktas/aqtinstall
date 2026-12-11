@@ -27,8 +27,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[test,check]"
-      - run: ruff check aqt tests
-      - run: ruff format --check aqt tests
+      - run: ruff check aqt tests tools
+      - run: ruff format --check aqt tests tools
       - run: mypy aqt
 
   test:
@@ -77,7 +77,8 @@ jobs:
             arch: win64_msvc2022_64
             folder: msvc2022_64
     env:
-      QT: "6.12.0"
+      QT: "6.12.1"
+      QTC: "21.0.0"
       HOST: ${{ matrix.host }}
       ARCH: ${{ matrix.arch }}
       FOLDER: ${{ matrix.folder }}
@@ -91,28 +92,18 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install .
-      # Installs a Qt with one module, adds a second, removes it again, and removes the Qt,
-      # and checks after each step what the program lists as installed
-      - name: Install, add a module, remove it, remove the Qt
+      - name: Install Qt, add a module, and check Qt Creator listing/resolution
         shell: bash
         run: |
           set -euo pipefail
-          installed() { aqt list-installed -O qt | tr -d '\r'; }
           aqt version
 
           aqt install-qt "$HOST" desktop "$QT" "$ARCH" -m qtimageformats -O qt
-          test "$(installed)" = "$QT/$FOLDER qtimageformats"
           test "$("qt/$QT/$FOLDER/bin/qmake" -query QT_VERSION | tr -d '\r')" = "$QT"
 
           aqt install-qt "$HOST" desktop "$QT" "$ARCH" -m qtimageformats qtshadertools -O qt 2>&1 | tee add.log
           grep -q "Already installed: qtbase" add.log
           test "$(grep -c "Finished installation of " add.log)" = 1
-          test "$(installed)" = "$QT/$FOLDER qtimageformats qtshadertools"
 
-          aqt uninstall-qt "$HOST" desktop "$QT" "$ARCH" -m qtshadertools -O qt
-          test "$(installed)" = "$QT/$FOLDER qtimageformats"
-          test "$("qt/$QT/$FOLDER/bin/qmake" -query QT_VERSION | tr -d '\r')" = "$QT"
-
-          aqt uninstall-qt "$HOST" desktop "$QT" "$ARCH" -O qt
-          test -z "$(installed)"
-          test ! -e "qt/$QT"
+          aqt list-qtcreator | grep -q "$QTC"
+          aqt install-qtcreator "$HOST" "$QTC" --dry-run

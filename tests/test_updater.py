@@ -23,14 +23,6 @@ def setup_settings():
     "target_config, expected_err_pattern",
     (
         (
-            TargetConfig("5.15.2", "winrt", "win64_msvc2019_winrt_x86", "windows"),
-            re.compile(
-                r"Updater caused an IO error: .*No such file or directory: "
-                # '.*' wildcard used to match path separators on windows/*nix
-                r".*5\.15\.2.*winrt_x86_msvc2019.*bin.*qt.conf.*"
-            ),
-        ),
-        (
             TargetConfig("5.15.2", "desktop", "win64_msvc2019_64", "windows"),
             re.compile(
                 r"Updater caused an IO error: .*No such file or directory: "

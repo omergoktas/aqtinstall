@@ -21,8 +21,6 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 from typing import Any, List, Optional
 
-DOCS_CONFIG = "https://aqtinstall.readthedocs.io/en/stable/configuration.html#configuration"
-
 
 class AqtException(Exception):
     def __init__(
@@ -65,7 +63,7 @@ class ChecksumDownloadFailure(ArchiveDownloadError):
                 "If this Qt version was released very recently, try again later: "
                 "its checksums may not be on Qt's server yet",
                 "Consider modifying `requests.max_retries_to_retrieve_hash` in settings.ini",
-                f"Consider modifying `mirrors.trusted_mirrors` in settings.ini (see {DOCS_CONFIG})",
+                "Consider modifying `mirrors.trusted_mirrors` in settings.ini",
             ]
         )
         super(ChecksumDownloadFailure, self).__init__(
@@ -90,7 +88,7 @@ class MissingChecksumError(AqtException):
                 "Check your internet connection",
                 "If this Qt version was released very recently, try again later: "
                 "its checksums may not be on Qt's server yet",
-                f"Consider modifying `mirrors.trusted_mirrors` in settings.ini (see {DOCS_CONFIG})",
+                "Consider modifying `mirrors.trusted_mirrors` in settings.ini",
                 "If you trust the server, --UNSAFE-allow-missing-hash uses such a file without a check",
             ]
         )

@@ -25,12 +25,16 @@
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 import posixpath
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import islice, zip_longest
 from logging import getLogger
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 from xml.etree.ElementTree import Element  # noqa
 
+from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 
 from aqt.exceptions import (
@@ -69,13 +73,6 @@ class QtPackage:
     package_desc: str
     pkg_update_name: str
     version: Optional[Version] = field(default=None)
-    # The add-on module the archive is part of, as `--modules` names it; empty for Qt itself
-    module: str = ""
-    # How many archives its package has, the ones that `--archives` leaves out included
-    archives_of_package: int = 0
-    # The folder of the Qt build the archive is part of, under the output folder, such as
-    # 6.12.0/gcc_arm64; empty for an archive that is no part of a Qt build
-    qt_folder: str = ""
 
     def __repr__(self):
         v_info = f", version={self.version}" if self.version else ""
@@ -127,10 +124,6 @@ class ModuleToPackage:
 
     def has_package(self, package_name: str):
         return package_name in self._packages_to_modules
-
-    def module_of(self, package_name: str) -> Optional[str]:
-        """Returns the module that `package_name` is one of the possible packages of."""
-        return self._packages_to_modules.get(package_name)
 
     def get_modules(self) -> Iterable[str]:
         return self._modules_to_packages.keys()
@@ -622,19 +615,15 @@ class QtArchives:
         else:
             package_updates = update_xml.get_from(self.arch, self.is_include_base_package, target_packages)
         for packageupdate in package_updates:
-            module = self._module_of(packageupdate, target_packages)
             if not self.all_extra:
                 target_packages.remove_module_for_package(packageupdate.effective_name)
             should_filter_archives: bool = bool(self.subarchives) and self.should_filter_archives(
                 packageupdate.effective_name
             )
 
-            archives_of_package: List[QtPackage] = []
-            count_of_package = 0
             for archive, archive_install_path in zip_longest(
                 packageupdate.downloadable_archives, packageupdate.archive_install_paths, fillvalue=""
             ):
-                count_of_package += 1
                 archive_name = archive.split("-", maxsplit=1)[0]
                 if should_filter_archives and self.subarchives is not None and archive_name not in self.subarchives:
                     continue
@@ -646,7 +635,7 @@ class QtArchives:
                     # 5.15.0-0-202005140804qtbase-Linux-RHEL_7_6-GCC-Linux-RHEL_7_6-X86_64.7z
                     packageupdate.full_version + archive,
                 )
-                archives_of_package.append(
+                self.archives.append(
                     QtPackage(
                         name=archive_name,
                         base_url=base_url,
@@ -655,33 +644,8 @@ class QtArchives:
                         archive_install_path=archive_install_path,
                         package_desc=packageupdate.description,
                         pkg_update_name=packageupdate.name,
-                        module=module,
                     )
                 )
-            for qt_package in archives_of_package:
-                qt_package.archives_of_package = count_of_package
-            self.archives.extend(archives_of_package)
-
-    def _module_of(self, packageupdate: PackageUpdate, target_packages: ModuleToPackage) -> str:
-        """Returns the add-on module that a package is, as `--modules` and `list-qt --modules`
-        name it, and an empty name for Qt itself. An extension is named without its version,
-        qtpdf and not qtpdf@6.12.1, however it was asked for. With `--modules all` nobody named
-        the module, so its name is read from the package's: qtmultimedia from
-        qt.qt6.6120.addons.qtmultimedia.linux_gcc_arm64, and qt3d.debug_information from
-        qt.qt6.6120.addons.qt3d.debug_information.linux_gcc_arm64."""
-        module = target_packages.module_of(packageupdate.effective_name)
-        if module is not None:
-            return "" if module == self._base_module_name() else module.split("@", 1)[0]
-        if packageupdate.is_base_package():
-            return ""
-        words = packageupdate.effective_name.split(".")[:-1]
-        if len(words) > 1 and words[0] == "extensions":
-            return words[1]
-        if self._version_str() in words:
-            words = words[words.index(self._version_str()) + 1 :]
-        if words and words[0] == "addons":
-            words = words[1:]
-        return ".".join(words)
 
     def _parse_update_xmls(self, update_xmls: list[UpdateXmls], target_packages: Optional[ModuleToPackage]) -> None:
         if not target_packages:
@@ -725,188 +689,147 @@ class QtArchives:
         return TargetConfig(str(self.version), self.target, self.arch, self.os_name)
 
 
-class SrcDocExamplesArchives(QtArchives):
-    """Hold doc/src/example archive package list."""
+class QtCreatorArchives:
+    """Resolve prebuilt Qt Creator archives from download.qt.io official_releases or archive."""
 
-    def __init__(
-        self,
-        flavor: str,
-        os_name,
-        target,
-        version,
-        base,
-        subarchives=None,
-        modules=None,
-        all_extra=False,
-        is_include_base_package: bool = True,
-        timeout=(5, 5),
-    ):
-        self.flavor: str = flavor
-        self.target = target
-        self.os_name = os_name
-        self.base = base
-        self.logger = getLogger("aqt.archives")
-        super(SrcDocExamplesArchives, self).__init__(
-            os_name,
-            target,
-            version,
-            arch=self.flavor,
-            base=base,
-            subarchives=subarchives,
-            modules=modules,
-            all_extra=all_extra,
-            is_include_base_package=is_include_base_package,
-            timeout=timeout,
-        )
-
-    def _arch_ext(self) -> str:
-        return "_" + QtRepoProperty.sde_ext(self.version)
-
-    def _base_module_name(self) -> str:
-        """
-        This is the name for the base Qt Src/Doc/Example module, whose PackageUpdate.Name
-        property would be 'qt.123.examples' or 'qt.qt1.123.examples' for Qt 1.2.3 examples.
-        """
-        return self.flavor  # src | doc | examples
-
-    def _module_name_suffix(self, module: str) -> str:
-        return f"{self.flavor}.{module}"
-
-    def get_target_config(self) -> TargetConfig:
-        """Get target configuration.
-
-        :return tuple of three parameter, "src_doc_examples", target and arch
-        """
-        return TargetConfig("src_doc_examples", self.target, self.arch, self.os_name)
-
-    def _get_archives(self):
-        name = f"qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
-        self._get_archives_base(name)
-
-    def help_msg(self, missing_modules: Optional[List[str]] = None) -> List[str]:
-        _missing_modules: List[str] = missing_modules or []
-        cmd_type = "example" if self.flavor == "examples" else self.flavor
-        base_cmd = f"aqt list-{cmd_type} {self.os_name} {self.version}"
-        mods = f"Please use '{base_cmd} --modules' to show modules available."
-        has_non_base_pkg: bool = len(list(_missing_modules)) > 1
-        messages = []
-        if has_non_base_pkg:
-            messages.append(mods)
-        return messages
-
-
-class ToolArchives(QtArchives):
-    """Hold tool archive package list
-    when installing mingw tool, argument would be
-    ToolArchive(windows, desktop, mingw, 4.9.1-3)
-    when installing ifw tool, argument would be
-    ToolArchive(linux, desktop, ifw, "qt.tools.ifw.48")
-    """
+    PLATFORMS: Dict[str, str] = {
+        "mac": "mac_x64",
+        "linux": "linux_x64",
+        "linux_arm64": "linux_arm64",
+        "windows": "windows_x64",
+        "windows_arm64": "windows_arm64",
+    }
+    ROOTS: Tuple[str, ...] = ("official_releases/qtcreator", "archive/qtcreator")
+    WINDOWS_ADDONS: Tuple[str, ...] = ("qtcreatorcdbext.7z", "wininterrupt.7z")
 
     def __init__(
         self,
         os_name: str,
-        target: str,
-        tool_name: str,
+        version_str: str,
         base: str,
-        arch: str = "",
         timeout: Tuple[float, float] = (5, 5),
     ):
-        self.tool_name = tool_name
+        if os_name not in self.PLATFORMS:
+            raise CliInputError(f"Unsupported host '{os_name}' for Qt Creator.")
         self.os_name = os_name
+        self.platform_dir = self.PLATFORMS[os_name]
+        self.version = Version(version_str)
+        self.base = base
+        self.timeout = timeout
         self.logger = getLogger("aqt.archives")
-        super(ToolArchives, self).__init__(
-            os_name=os_name,
-            target=target,
-            version_str="0.0.1",  # dummy value
-            arch=arch,
-            base=base,
-            timeout=timeout,
-        )
+        self.archives: List[QtPackage] = []
+        self._get_archives()
 
-    def __str__(self):
-        return f"ToolArchives(tool_name={self.tool_name}, version={self.version}, arch={self.arch})"
+    @staticmethod
+    def _list_subdirs(html: str) -> List[str]:
+        soup = BeautifulSoup(html, "html.parser")
+        subdirs: List[str] = []
+        for link in soup.find_all("a", href=True):
+            href = str(link["href"])
+            parsed = urlparse(href)
+            if parsed.scheme or parsed.netloc or not parsed.path.endswith("/"):
+                continue
+            name = posixpath.normpath(parsed.path)
+            if "/" in name or name in (".", ".."):
+                continue
+            subdirs.append(name)
+        return subdirs
 
-    def handle_missing_updates_xml(self, e: ArchiveDownloadError):
-        msg = f"Failed to locate XML data for the tool '{self.tool_name}'."
-        help_msg = f"Please use 'aqt list-tool {self.os_name} {self.target}' to show tools available."
-        raise ArchiveListError(msg, suggested_action=[help_msg]) from e
+    @classmethod
+    def list_versions(
+        cls,
+        base: str,
+        timeout: Tuple[float, float] = (5, 5),
+        include_archive: bool = False,
+    ) -> List[Version]:
+        roots = cls.ROOTS if include_archive else (cls.ROOTS[0],)
+        series_urls: List[str] = []
+        for root in roots:
+            root_url = posixpath.join(base, root) + "/"
+            html = getUrl(root_url, timeout)
+            for subdir in cls._list_subdirs(html):
+                if re.fullmatch(r"\d+\.\d+", subdir):
+                    series_urls.append(posixpath.join(base, root, subdir) + "/")
 
-    def _get_archives(self):
-        os_segment = self._resolve_os_segment()
-        os_target_folder = self._main_repo_folder(os_segment, self.tool_name)
+        def fetch_series(url: str) -> List[Version]:
+            found: List[Version] = []
+            try:
+                series_html = getUrl(url, timeout)
+            except ArchiveDownloadError:
+                return found
+            for entry in cls._list_subdirs(series_html):
+                if re.fullmatch(r"\d+\.\d+\.\d+", entry):
+                    found.append(Version(entry))
+            return found
 
-        update_xml_url = posixpath.join(os_target_folder, "Updates.xml")
-        try:
-            update_xml_text = self._download_update_xml(update_xml_url)
-        except ArchiveDownloadError as e:
-            if self.tool_name == "tools_ifw":
-                message = f"The package '{self.tool_name}' contains no downloadable archives for variant '{self.arch}'!"
-                raise NoPackageFound(message, suggested_action=self.help_msg()) from e
-            raise
+        versions: Set[Version] = set()
+        if series_urls:
+            with ThreadPoolExecutor(max_workers=min(8, len(series_urls))) as pool:
+                for batch in pool.map(fetch_series, series_urls):
+                    versions.update(batch)
+        return sorted(versions)
 
-        update_xmls = [UpdateXmls(os_target_folder, update_xml_text)]
-        self._parse_update_xmls(update_xmls, None)
+    def _get_archives(self) -> None:
+        series = f"{self.version.major}.{self.version.minor}"
+        found_dir: Optional[str] = None
+        available: Set[str] = set()
+        for root in self.ROOTS:
+            rel_dir = posixpath.join(root, series, str(self.version), "installer_source", self.platform_dir)
+            url = posixpath.join(self.base, rel_dir) + "/"
+            try:
+                html = getUrl(url, self.timeout)
+            except ArchiveDownloadError:
+                continue
+            soup = BeautifulSoup(html, "html.parser")
+            available = {
+                posixpath.basename(href)
+                for link in soup.find_all("a", href=True)
+                if (href := str(link["href"])).endswith(".7z")
+            }
+            found_dir = rel_dir
+            break
 
-    def _main_repo_folder(self, os_segment: str, name: str) -> str:
-        """Build the main repository folder path for Updates.xml."""
-        # For IFW, variants live under 'ifw/<variant>'. The variant 'tools_ifw47' still
-        # resides in the legacy place '.../desktop/tools_ifw' but we don't use it any
-        # more. Unspecified version won't go here and won't fall back to any version,
-        # but will include all versions.
-        if name == "tools_ifw":
-            ifw_version = self.arch.replace("qt.tools.ifw.", "tools_ifw_")
-            os_target_folder = posixpath.join("online/qtsdkrepository", os_segment, "ifw", ifw_version)
-            self._debug_repo_choice = "ifw"
-        else:
-            os_target_folder = posixpath.join("online/qtsdkrepository", os_segment, self.target, name)
-            self._debug_repo_choice = "desktop"
-        return os_target_folder
-
-    def _parse_update_xml(self, os_target_folder: str, update_xml_text: str, *ignored: Any) -> None:
-        update_xml = Updates.fromstring(self.base, update_xml_text)
-        self._append_tool_update(os_target_folder, update_xml, self.arch)
-
-    def help_msg(self, *args) -> List[str]:
-        return [f"Please use 'aqt list-tool {self.os_name} {self.target} {self.tool_name}' to show tool variants available."]
-
-    def get_target_config(self) -> TargetConfig:
-        """Get target configuration.
-
-        :return tuple of three parameter, "Tools", target and arch
-        """
-        return TargetConfig("Tools", self.target, self.arch, self.os_name)
-
-    def _append_tool_update(self, os_target_folder, update_xml, target):
-        packageupdate = update_xml.get(target)
-        if packageupdate is None:
-            message = f"The package '{self.arch}' was not found while parsing XML of package information!"
-            raise NoPackageFound(message, suggested_action=self.help_msg())
-        name = packageupdate.name
-        named_version = packageupdate.full_version
-        package_desc = packageupdate.description
-        downloadable_archives = packageupdate.downloadable_archives
-        archive_install_paths = packageupdate.archive_install_paths
-        if not downloadable_archives:
-            message = f"The package '{self.arch}' contains no downloadable archives!"
-            raise NoPackageFound(message)
-        for archive, archive_install_path in zip_longest(downloadable_archives, archive_install_paths, fillvalue=""):
-            archive_path = posixpath.join(
-                # online/qtsdkrepository/linux_x64/ifw/tools_ifw_47/
-                os_target_folder,
-                # qt.tools.ifw.47/
-                name,
-                # 4.7.0-0-202402231255ifw-linux-x64.7z
-                f"{named_version}{archive}",
+        if found_dir is None:
+            raise ArchiveListError(
+                f"Failed to locate Qt Creator {self.version} for {self.os_name} ({self.platform_dir}) "
+                "under official_releases/qtcreator or archive/qtcreator."
             )
+
+        if self.os_name == "mac":
+            main_archive = (
+                "qtcreator-signed.7z"
+                if "qtcreator-signed.7z" in available
+                else ("qtcreator.7z" if "qtcreator.7z" in available else None)
+            )
+        else:
+            main_archive = "qtcreator.7z" if "qtcreator.7z" in available else None
+
+        if main_archive is None:
+            raise ArchiveListError(
+                f"Qt Creator {self.version} has no prebuilt Qt Creator archive for {self.os_name} ({self.platform_dir}) "
+                f"at '{found_dir}'."
+            )
+
+        selected: List[str] = [main_archive]
+        if self.os_name in ("windows", "windows_arm64"):
+            for addon in self.WINDOWS_ADDONS:
+                if addon in available:
+                    selected.append(addon)
+
+        for archive in selected:
+            archive_path = posixpath.join(found_dir, archive)
             self.archives.append(
                 QtPackage(
-                    name=name,
+                    name=f"qtcreator-{self.version}",
                     base_url=self.base,
                     archive_path=archive_path,
                     archive=archive,
-                    archive_install_path=archive_install_path,
-                    package_desc=package_desc,
-                    pkg_update_name=name,  # Redundant
+                    archive_install_path="",
+                    package_desc=f"Qt Creator {self.version} ({self.platform_dir})",
+                    pkg_update_name=f"qtcreator.{self.version}.{self.platform_dir}",
+                    version=self.version,
                 )
             )
+
+    def get_packages(self) -> List[QtPackage]:
+        return self.archives

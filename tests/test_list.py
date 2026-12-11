@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, List, Optional, Set, Union
-from urllib.parse import urlparse
 
 import pytest
 
@@ -26,7 +25,6 @@ from aqt.metadata import (
     MetadataFactory,
     QtRepoProperty,
     SimpleSpec,
-    ToolData,
     Version,
     Versions,
     show_list,
@@ -125,7 +123,6 @@ def spec_regex():
     [
         ("windows", "android", "windows-android.html", "windows-android-expect.json"),
         ("windows", "desktop", "windows-desktop.html", "windows-desktop-expect.json"),
-        ("windows", "winrt", "windows-winrt.html", "windows-winrt-expect.json"),
         ("linux", "android", "linux-android.html", "linux-android-expect.json"),
         ("linux", "desktop", "linux-desktop.html", "linux-desktop-expect.json"),
         ("linux_arm64", "desktop", "linux_arm64-desktop.html", "linux_arm64-desktop-expect.json"),
@@ -138,15 +135,11 @@ def spec_regex():
         ("windows", "android", "mirror-tag-in-a.html", "mirror-expect.json"),
     ],
 )
-def test_list_versions_tools(monkeypatch, spec_regex, os_name, target, in_file, expect_out_file):
+def test_list_versions(monkeypatch, spec_regex, os_name, target, in_file, expect_out_file):
     _html = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args, **kwargs: _html)
 
     expected = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
-
-    # Test 'aqt list-tool'
-    tools = MetadataFactory(ArchiveId("tools", os_name, target)).getList()
-    assert tools == expected["tools"]
 
     # Test 'aqt list-qt'
     expected_output = expected["qt"]["qt"]
@@ -178,20 +171,14 @@ def test_list_versions_tools(monkeypatch, spec_regex, os_name, target, in_file, 
 
 
 @pytest.mark.parametrize(
-    "version,extension,in_file,expect_out_file",
+    "version,in_file,expect_out_file",
     [
-        ("5.14.0", "", "windows-5140-update.xml", "windows-5140-expect.json"),
-        ("5.15.0", "", "windows-5150-update.xml", "windows-5150-expect.json"),
-        (
-            "5.15.2",
-            "src_doc_examples",
-            "windows-5152-src-doc-example-update.xml",
-            "windows-5152-src-doc-example-expect.json",
-        ),
-        ("6.2.0", "", "windows-620-update.xml", "windows-620-expect.json"),
+        ("5.14.0", "windows-5140-update.xml", "windows-5140-expect.json"),
+        ("5.15.0", "windows-5150-update.xml", "windows-5150-expect.json"),
+        ("6.2.0", "windows-620-update.xml", "windows-620-expect.json"),
     ],
 )
-def test_list_qt_modules(monkeypatch, version: str, extension: str, in_file: str, expect_out_file: str):
+def test_list_qt_modules(monkeypatch, version: str, in_file: str, expect_out_file: str):
     archive_id = ArchiveId("qt", "windows", "desktop")
     _xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
     expect = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
@@ -201,154 +188,6 @@ def test_list_qt_modules(monkeypatch, version: str, extension: str, in_file: str
     for arch in expect["architectures"]:
         modules = MetadataFactory(archive_id).fetch_modules(Version(version), arch)
         assert modules == sorted(expect["modules_by_arch"][arch])
-
-
-@pytest.fixture
-def win_5152_sde_xml_file() -> str:
-    return (Path(__file__).parent / "data" / "windows-5152-src-doc-example-update.xml").read_text("utf-8")
-
-
-def win_sde_expected(cmd_type: str, query_type: str, expect_out_file: str) -> Set[str]:
-    assert cmd_type in ("src", "doc", "examples")
-    assert query_type in ("archives", "modules")
-    _json = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
-    return set(_json[cmd_type][query_type])
-
-
-def win_5152_sde_expected(cmd_type: str, query_type: str) -> Set[str]:
-    return win_sde_expected(cmd_type, query_type, "windows-5152-src-doc-example-expect.json")
-
-
-@pytest.mark.parametrize(
-    "cmd_type, host, version, expected",
-    [
-        (
-            _cmd_type,
-            "windows",
-            "5.15.2",
-            win_5152_sde_expected(_cmd_type, "archives"),
-        )
-        for _cmd_type in ("src", "doc", "examples")
-    ],
-)
-def test_list_src_doc_examples_archives(
-    monkeypatch, win_5152_sde_xml_file, cmd_type: str, host: str, version: str, expected: Set[str]
-):
-    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: win_5152_sde_xml_file)
-
-    archive_id = ArchiveId("qt", host, "desktop")
-    archives = set(MetadataFactory(archive_id).fetch_archives_sde(cmd_type, Version(version)))
-    assert archives == expected
-
-
-@pytest.mark.parametrize(
-    "cmd_type, host, version, expected",
-    [
-        (
-            _cmd_type,
-            "windows",
-            "5.15.2",
-            win_5152_sde_expected(_cmd_type, "modules"),
-        )
-        for _cmd_type in ("doc", "examples")
-    ],
-)
-def test_list_src_doc_examples_modules(
-    monkeypatch, win_5152_sde_xml_file, cmd_type: str, host: str, version: str, expected: Set[str]
-):
-    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: win_5152_sde_xml_file)
-
-    archive_id = ArchiveId("qt", host, "desktop")
-    modules = set(MetadataFactory(archive_id).fetch_modules_sde(cmd_type, Version(version)))
-    assert modules == expected
-
-
-@pytest.mark.parametrize(
-    "command, updates_file, url, expected",
-    (
-        (
-            "list-src windows 5.15.2",
-            "windows-5152-src-doc-example-update.xml",
-            re.compile(r"/windows_x86/desktop/qt5_5152_src_doc_examples/Updates\.xml$"),
-            win_5152_sde_expected("src", "archives"),
-        ),
-        (
-            "list-doc windows 5.15.2",
-            "windows-5152-src-doc-example-update.xml",
-            re.compile(r"/windows_x86/desktop/qt5_5152_src_doc_examples/Updates\.xml$"),
-            win_5152_sde_expected("doc", "archives"),
-        ),
-        (
-            "list-example windows 5.15.2",
-            "windows-5152-src-doc-example-update.xml",
-            re.compile(r"/windows_x86/desktop/qt5_5152_src_doc_examples/Updates\.xml$"),
-            win_5152_sde_expected("examples", "archives"),
-        ),
-        (
-            "list-doc windows 5.15.2 --modules",
-            "windows-5152-src-doc-example-update.xml",
-            re.compile(r"/windows_x86/desktop/qt5_5152_src_doc_examples/Updates\.xml$"),
-            win_5152_sde_expected("doc", "modules"),
-        ),
-        (
-            "list-example windows 5.15.2 --modules",
-            "windows-5152-src-doc-example-update.xml",
-            re.compile(r"/windows_x86/desktop/qt5_5152_src_doc_examples/Updates\.xml$"),
-            win_5152_sde_expected("examples", "modules"),
-        ),
-        (
-            "list-src windows 6.8.1",
-            "all_os-681-src-doc-example-update.xml",
-            re.compile(r"/all_os/qt/qt6_681_(?:unix|windows)_line_endings_src/Updates\.xml$"),
-            win_sde_expected("src", "archives", "all_os-681-src-doc-example-expect.json"),
-        ),
-        (
-            "list-doc windows 6.8.1",
-            "all_os-681-src-doc-example-update.xml",
-            re.compile(r"/all_os/qt/qt6_681_(?:unix|windows)_line_endings_src/Updates\.xml$"),
-            win_sde_expected("doc", "archives", "all_os-681-src-doc-example-expect.json"),
-        ),
-        (
-            "list-example windows 6.8.1",
-            "all_os-681-src-doc-example-update.xml",
-            re.compile(r"/all_os/qt/qt6_681_(?:unix|windows)_line_endings_src/Updates\.xml$"),
-            win_sde_expected("examples", "archives", "all_os-681-src-doc-example-expect.json"),
-        ),
-        (
-            "list-src all_os 6.8.1",
-            "all_os-681-src-doc-example-update.xml",
-            re.compile(r"/all_os/qt/qt6_681_(?:unix|windows)_line_endings_src/Updates\.xml$"),
-            win_sde_expected("src", "archives", "all_os-681-src-doc-example-expect.json"),
-        ),
-        (
-            "list-doc all_os 6.8.1",
-            "all_os-681-src-doc-example-update.xml",
-            re.compile(r"/all_os/qt/qt6_681_(?:unix|windows)_line_endings_src/Updates\.xml$"),
-            win_sde_expected("doc", "archives", "all_os-681-src-doc-example-expect.json"),
-        ),
-        (
-            "list-example all_os 6.8.1",
-            "all_os-681-src-doc-example-update.xml",
-            re.compile(r"/all_os/qt/qt6_681_(?:unix|windows)_line_endings_src/Updates\.xml$"),
-            win_sde_expected("examples", "archives", "all_os-681-src-doc-example-expect.json"),
-        ),
-    ),
-)
-def test_list_src_doc_examples_cli(
-    monkeypatch, capsys, command: str, updates_file: str, url: re.Pattern, expected: Set[str]
-):
-    def mock_fetch(self, rest_of_url):
-        assert url.search(rest_of_url), f"Unexpected URL: {rest_of_url}"
-        return (Path(__file__).parent / "data" / updates_file).read_text("utf-8")
-
-    monkeypatch.setattr(MetadataFactory, "fetch_http", mock_fetch)
-
-    cli = Cli()
-    assert 0 == cli.run(command.split())
-    out, err = capsys.readouterr()
-    assert not err
-    out_set = set(out.strip().split())
-    assert out_set == expected
 
 
 @pytest.mark.parametrize(
@@ -428,53 +267,6 @@ def test_list_archives_bad_xml(monkeypatch, xml_content: str):
     with pytest.raises(ArchiveListError) as e:
         MetadataFactory(archive_id, archives_query=archives_query).getList()
     assert e.type == ArchiveListError
-
-
-@pytest.mark.parametrize(
-    "host, target, tool_name",
-    [
-        ("mac", "desktop", "tools_cmake"),
-        ("mac", "desktop", "tools_ifw"),
-        ("mac", "desktop", "tools_qtcreator"),
-    ],
-)
-def test_tool_modules(monkeypatch, host: str, target: str, tool_name: str):
-    archive_id = ArchiveId("tools", host, target)
-    expect_out_file = "{}-{}-{}-expect.json".format(host, target, tool_name)
-    expect = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
-
-    if tool_name != "tools_ifw":
-        in_file = "{}-{}-{}-update.xml".format(host, target, tool_name)
-        _xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
-
-        def _mock_fetch_http(self, _, *args, **kwargs):
-            return _xml
-
-    else:
-
-        def _mock_fetch_http(self, rest_of_url, *args, **kwargs):
-            if not rest_of_url.startswith("online/qtsdkrepository/mac_x64/ifw/"):
-                raise ArchiveDownloadError(f"No such file at {rest_of_url}")
-
-            tail = rest_of_url.removeprefix("online/qtsdkrepository/mac_x64/ifw/")
-            _html = (Path(__file__).parent / "data" / "mac-desktop-tools_ifw.html").read_text("utf-8")
-            if tail == "":
-                return _html
-            if not tail.endswith("/Updates.xml"):
-                assert False, f"Fetched an unexpected file at '{rest_of_url}'"
-
-            variant = tail.removesuffix("/Updates.xml")
-            in_file = "{}-{}-{}-{}-update.xml".format(host, target, tool_name, variant)
-            _xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
-            return _xml
-
-    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
-
-    modules = MetadataFactory(archive_id, tool_name=tool_name).getList()
-    assert modules == expect["modules"]
-
-    table = MetadataFactory(archive_id, tool_name=tool_name, is_long_listing=True).getList()
-    assert table._rows(table.long_heading_keys) == expect["long_listing"]
 
 
 @pytest.mark.parametrize(
@@ -714,12 +506,9 @@ def test_list_desktop_arches_qt5130(monkeypatch, capsys, host: str, has_wasm: bo
 @pytest.mark.parametrize(
     "cmd, host, expect",
     (
-        ("list-qt", "windows", {"desktop", "android", "winrt"}),
+        ("list-qt", "windows", {"desktop", "android"}),
         ("list-qt", "linux", {"desktop", "android"}),
         ("list-qt", "mac", {"desktop", "android", "ios"}),
-        ("list-tool", "windows", {"desktop", "android", "winrt"}),
-        ("list-tool", "linux", {"desktop", "android"}),
-        ("list-tool", "mac", {"desktop", "android", "ios"}),
     ),
 )
 def test_list_targets(capsys, cmd: str, host: str, expect: Set[str]):
@@ -735,12 +524,6 @@ def test_list_targets(capsys, cmd: str, host: str, expect: Set[str]):
     (
         ("list-qt", "windows", "ios"),
         ("list-qt", "linux", "ios"),
-        ("list-qt", "linux", "winrt"),
-        ("list-qt", "mac", "winrt"),
-        ("list-tool", "windows", "ios"),
-        ("list-tool", "linux", "ios"),
-        ("list-tool", "linux", "winrt"),
-        ("list-tool", "mac", "winrt"),
     ),
 )
 def test_list_wrong_target(capsys, cmd: str, host: str, target: str):
@@ -772,34 +555,7 @@ def test_invalid_spec(capsys, cmd: str, spec: str):
     assert err.strip().startswith(expect_prefix)
 
 
-@pytest.mark.parametrize(
-    "simple_spec, expected_name",
-    (
-        (SimpleSpec("*"), "mytool.999"),
-        (SimpleSpec(">3.5"), "mytool.999"),
-        (SimpleSpec("3.5.5"), "mytool.355"),
-        (SimpleSpec("<3.5"), "mytool.300"),
-        (SimpleSpec("<=3.5"), "mytool.355"),
-        (SimpleSpec("<=3.5.0"), "mytool.350"),
-        (SimpleSpec(">10"), None),
-    ),
-)
-def test_list_choose_tool_by_version(simple_spec, expected_name):
-    tools_data = {
-        "mytool.999": {"Version": "9.9.9", "Name": "mytool.999"},
-        "mytool.355": {"Version": "3.5.5", "Name": "mytool.355"},
-        "mytool.350": {"Version": "3.5.0", "Name": "mytool.350"},
-        "mytool.300": {"Version": "3.0.0", "Name": "mytool.300"},
-    }
-    item = MetadataFactory.choose_highest_version_in_spec(tools_data, simple_spec)
-    if item is not None:
-        assert item["Name"] == expected_name
-    else:
-        assert expected_name is None
-
-
 mac_qt = ArchiveId("qt", "mac", "desktop")
-wrong_tool_name_msg = "Please use 'aqt list-tool mac desktop' to check what tools are available."
 wrong_qt_version_msg = "Please use 'aqt list-qt mac desktop' to show versions of Qt available."
 wrong_arch_msg = "Please use 'aqt list-qt mac desktop --arch <QT_VERSION>' to list valid architectures."
 
@@ -811,10 +567,6 @@ wrong_arch_msg = "Please use 'aqt list-qt mac desktop --arch <QT_VERSION>' to li
         (
             MetadataFactory(mac_qt, spec=SimpleSpec("5.0")),
             ["Please use 'aqt list-qt mac desktop' to check that versions of qt exist within the spec '5.0'."],
-        ),
-        (
-            MetadataFactory(ArchiveId("tools", "mac", "desktop"), tool_name="ifw"),
-            [wrong_tool_name_msg],
         ),
         (
             MetadataFactory(mac_qt, architectures_ver="1.2.3"),
@@ -925,107 +677,6 @@ def test_list_to_version(monkeypatch, archive_id, spec, version_str, arch: Optio
         assert MetadataFactory(archive_id, spec=spec)._to_version(version_str, arch) == expect
 
 
-def test_list_fetch_tool_by_simple_spec(monkeypatch):
-    update_xml = (Path(__file__).parent / "data" / "windows-desktop-tools_vcredist-update.xml").read_text("utf-8")
-    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: update_xml)
-
-    expect_json = (Path(__file__).parent / "data" / "windows-desktop-tools_vcredist-expect.json").read_text("utf-8")
-    expected = json.loads(expect_json)["modules_data"]
-
-    def check(actual, expect):
-        for key in (
-            "Description",
-            "DisplayName",
-            "DownloadableArchives",
-            "ReleaseDate",
-            "SHA1",
-            "Version",
-            "Virtual",
-        ):
-            assert actual[key] == expect[key]
-
-    meta = MetadataFactory(ArchiveId("tools", "windows", "desktop"))
-    check(
-        meta.fetch_tool_by_simple_spec(tool_name="tools_vcredist", simple_spec=SimpleSpec("2011")),
-        expected["qt.tools.vcredist"],
-    )
-    check(
-        meta.fetch_tool_by_simple_spec(tool_name="tools_vcredist", simple_spec=SimpleSpec("2014")),
-        expected["qt.tools.vcredist_msvc2013_x86"],
-    )
-    nonexistent = meta.fetch_tool_by_simple_spec(tool_name="tools_vcredist", simple_spec=SimpleSpec("1970"))
-    assert nonexistent is None
-
-    # Simulate a broken Updates.xml file, with invalid versions
-    highest_module_info = MetadataFactory.choose_highest_version_in_spec(
-        all_tools_data={"some_module": {"Version": "not_a_version"}},
-        simple_spec=SimpleSpec("*"),
-    )
-    assert highest_module_info is None
-
-
-@pytest.mark.parametrize(
-    "columns, expect",
-    (
-        (
-            120,
-            "   Tool Variant Name            Version          Release Date          Display Name                  Description        \n"  # noqa: E501
-            "========================================================================================================================\n"  # noqa: E501
-            "qt.tools.qtdesignstudio   2.3.1-0-202112170945   2021-12-17     Qt Design Studio              Qt Design Studio is a UI  \n"  # noqa: E501
-            "                                                                2.3.1-community               design and development    \n"  # noqa: E501
-            "                                                                                              environment for creating  \n"  # noqa: E501
-            "                                                                                              animated UIs and          \n"  # noqa: E501
-            "                                                                                              previewing them on the    \n"  # noqa: E501
-            "                                                                                              desktop or on Android and \n"  # noqa: E501
-            "                                                                                              embedded Linux devices. It\n"  # noqa: E501
-            "                                                                                              provides you with tools   \n"  # noqa: E501
-            "                                                                                              for accomplishing your    \n"  # noqa: E501
-            "                                                                                              tasks throughout the whole\n"  # noqa: E501
-            "                                                                                              process, from design to   \n"  # noqa: E501
-            "                                                                                              production.               \n",  # noqa: E501
-        ),
-        (
-            80,
-            "   Tool Variant Name            Version          Release Date\n"
-            "=============================================================\n"
-            "qt.tools.qtdesignstudio   2.3.1-0-202112170945   2021-12-17  \n",
-        ),
-        (
-            0,
-            "   Tool Variant Name            Version          Release Date             Display Name                                                                                                                                                 Description                                                                                                                                    \n"  # noqa: E501
-            "======================================================================================================================================================================================================================================================================================================================================================================================\n"  # noqa: E501
-            "qt.tools.qtdesignstudio   2.3.1-0-202112170945   2021-12-17     Qt Design Studio 2.3.1-community   Qt Design Studio is a UI design and development environment for creating animated UIs and previewing them on the desktop or on Android and embedded Linux devices. It provides you with tools for accomplishing your tasks throughout the whole process, from design to production.\n",  # noqa: E501
-        ),
-    ),
-)
-def test_show_list_tools_long_qtdesignstudio(capsys, monkeypatch, columns, expect):
-    _html = (Path(__file__).parent / "data" / "mac-desktop-tools_qtdesignstudio.html").read_text("utf-8")
-    update_xml = (Path(__file__).parent / "data" / "mac-desktop-tools_qtdesignstudio-update.xml").read_text("utf-8")
-
-    def _mock_fetch_http(self, rest_of_url, *args, **kwargs):
-        if rest_of_url.endswith("/tools_qtdesignstudio/"):
-            return _html
-        if rest_of_url.endswith("/tools_qtdesignstudio/Updates.xml"):
-            return update_xml
-        else:
-            assert False, f"Fetched an unexpected file at '{rest_of_url}'"
-
-    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
-
-    monkeypatch.setattr(shutil, "get_terminal_size", lambda fallback: os.terminal_size((columns, 24)))
-
-    meta = MetadataFactory(
-        ArchiveId("tools", "mac", "desktop"),
-        tool_name="tools_qtdesignstudio",
-        is_long_listing=True,
-    )
-    show_list(meta)
-    out, err = capsys.readouterr()
-    sys.stdout.write(out)
-    sys.stderr.write(err)
-    assert out == expect
-
-
 LONG_MODULES_WIN_5140_120 = (
     "   Module Name                        Display Name                     Release Date   Download Size   Installed Size\n"
     "====================================================================================================================\n"
@@ -1102,28 +753,13 @@ def test_show_list_versions(monkeypatch, capsys):
     assert out == expected
 
 
-def test_show_list_tools(monkeypatch, capsys):
-    page = (Path(__file__).parent / "data" / "mac-desktop.html").read_text("utf-8")
-    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args, **kwargs: page)
-
-    expect_file = Path(__file__).parent / "data" / "mac-desktop-expect.json"
-    expect = "\n".join(json.loads(expect_file.read_text("utf-8"))["tools"]) + "\n"
-
-    meta = MetadataFactory(ArchiveId("tools", "mac", "desktop"))
-    show_list(meta)
-    out, err = capsys.readouterr()
-    sys.stdout.write(out)
-    sys.stderr.write(err)
-    assert out == expect
-
-
 def test_show_list_empty(monkeypatch, capsys):
     monkeypatch.setattr(MetadataFactory, "getList", lambda self: [])
-    meta = MetadataFactory(ArchiveId("tools", "mac", "desktop"))
+    meta = MetadataFactory(mac_qt)
     with pytest.raises(EmptyMetadata) as error:
         show_list(meta)
     assert error.type == EmptyMetadata
-    assert format(error.value) == "No tools available for this request."
+    assert format(error.value) == "No versions available for this request."
 
 
 @pytest.mark.parametrize(
@@ -1172,82 +808,9 @@ def test_show_list_bad_connection_for_checksum(monkeypatch, capsys, exception_cl
         "* If this Qt version was released very recently, try again later: "
         "its checksums may not be on Qt's server yet\n"
         "* Consider modifying `requests.max_retries_to_retrieve_hash` in settings.ini\n"
-        "* Consider modifying `mirrors.trusted_mirrors` in settings.ini "
-        "(see https://aqtinstall.readthedocs.io/en/stable/configuration.html#configuration)\n"
+        "* Consider modifying `mirrors.trusted_mirrors` in settings.ini\n"
         "* Please use 'aqt list-qt linux desktop' to show versions of Qt available.\n"
     )
-
-
-def fetch_expected_tooldata(json_filename: str) -> ToolData:
-    text = (Path(__file__).parent / "data" / json_filename).read_text("utf-8")
-    raw_tooldata: List[List[str]] = json.loads(text)["long_listing"]
-    keys = ("Version", "ReleaseDate", "DisplayName", "Description")
-
-    tools: Dict[str, Dict[str, str]] = {}
-    for variant_name, *values in raw_tooldata:
-        assert len(keys) == len(values)
-        tools[variant_name] = {k: v for k, v in zip(keys, values)}
-
-    return ToolData(tools)
-
-
-@pytest.mark.parametrize(
-    "host, target, tool_name",
-    (
-        ("mac", "desktop", "tools_cmake"),
-        ("mac", "desktop", "sdktool"),
-    ),
-)
-def test_list_tool_cli(monkeypatch, capsys, host: str, target: str, tool_name: str):
-    html_file = f"{host}-{target}.html"
-    xml_file = f"{host}-{target}-{tool_name}-update.xml"
-    html_expect = f"{host}-{target}-expect.json"
-    xml_expect = f"{host}-{target}-{tool_name}-expect.json"
-    htmltext, xmltext, htmljson, xmljson = [
-        (Path(__file__).parent / "data" / filename).read_text("utf-8")
-        for filename in (html_file, xml_file, html_expect, xml_expect)
-    ]
-    expected_tools = set(json.loads(htmljson)["tools"])
-    xml_data = json.loads(xmljson)
-    expected_tool_modules = set(xml_data["modules"])
-
-    def _mock_fetch_http(_, rest_of_url, *args, **kwargs: str) -> str:
-        if not rest_of_url.endswith("Updates.xml"):
-            return htmltext
-        folder = urlparse(rest_of_url).path.split("/")[-2]
-        assert folder.startswith("tools_") or folder in ["sdktool"]
-        return xmltext
-
-    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
-
-    cli = Cli()
-    cli.run(["list-tool", host, target])
-    out, err = capsys.readouterr()
-    assert not err
-    output_set = set(out.strip().split())
-    assert output_set == expected_tools
-
-    cli.run(["list-tool", host, target, tool_name])
-    out, err = capsys.readouterr()
-    assert not err
-    output_set = set(out.strip().split())
-    assert output_set == expected_tool_modules
-
-    # Test abbreviated tool name: "aqt list-tool mac desktop ifw"
-    assert tool_name.startswith("tools_") or tool_name in ["sdktool"]
-    short_tool_name = tool_name[6:] if tool_name.startswith("tools_") else tool_name
-    cli.run(["list-tool", host, target, short_tool_name])
-    out, err = capsys.readouterr()
-    assert not err
-    output_set = set(out.strip().split())
-    assert output_set == expected_tool_modules
-
-    cli.run(["list-tool", host, target, tool_name, "-l"])
-    out, err = capsys.readouterr()
-    assert not err
-
-    expected_tooldata = format(fetch_expected_tooldata(xml_expect))
-    assert out.strip() == expected_tooldata.strip()
 
 
 def test_fetch_http_ok(monkeypatch):

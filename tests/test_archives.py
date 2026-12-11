@@ -10,11 +10,8 @@ import pytest
 
 from aqt.archives import (
     ModuleToPackage,
-    PackageUpdate,
     QtArchives,
     QtPackage,
-    SrcDocExamplesArchives,
-    ToolArchives,
     Updates,
 )
 from aqt.exceptions import (
@@ -79,21 +76,14 @@ def corrupt_xmlfile():
     return "<UnclosedTag></SomeOtherTag>"
 
 
-@pytest.mark.parametrize(
-    "archives_class, init_args",
-    (
-        (QtArchives, ("mac", "desktop", "1.2.3", "clang", Settings.baseurl)),
-        (ToolArchives, ("mac", "desktop", "tools_qtifw", Settings.baseurl)),
-    ),
-)
-def test_qtarchive_parse_corrupt_xmlfile(monkeypatch, corrupt_xmlfile, archives_class, init_args):
+def test_qtarchive_parse_corrupt_xmlfile(monkeypatch, corrupt_xmlfile):
     monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: corrupt_xmlfile)
     monkeypatch.setattr(
         "aqt.archives.get_hash", lambda *args, **kwargs: hashlib.sha256(bytes(corrupt_xmlfile, "utf-8")).hexdigest()
     )
 
     with pytest.raises(ArchiveListError) as error:
-        archives_class(*init_args)
+        QtArchives("mac", "desktop", "1.2.3", "clang", Settings.baseurl)
     assert error.type == ArchiveListError
     assert format(error.value) == "Downloaded metadata is corrupted. mismatched tag: line 1, column 15"
 
@@ -189,67 +179,8 @@ def test_qt_archives_modules(monkeypatch, arch, requested_module_names, has_none
         expected_meta = locate_module_data(expected, mod_name)
         qt_packages = list(qt_packages)
         verify_qt_package_stride(qt_packages, expected_meta)
-        # Every archive says which module it is part of, and how many archives its package has
-        for qt_package in qt_packages:
-            assert qt_package.module == ("" if mod_name == qt_base else mod_name.split(".")[-1])
-            assert qt_package.archives_of_package == len(qt_packages)
 
     assert len(unvisited_modules) == 0, f"Failed to produce packages for {unvisited_modules}"
-
-
-@pytest.mark.parametrize(
-    "tool_name, tool_variant_name, is_expect_fail",
-    (
-        ("tools_qtcreator", "qt.tools.qtcreator", False),
-        ("tools_qtcreator", "qt.tools.qtcreatordbg", False),
-        ("tools_qtcreator", "qt.tools.qtcreatordev", False),
-        ("tools_qtcreator", "qt.tools.qtifw", True),
-        ("tools_qtdesignstudio", "qt.tools.qtdesignstudio", False),
-    ),
-)
-def test_tools_variants(monkeypatch, tool_name, tool_variant_name, is_expect_fail: bool):
-    host, target, base = "mac", "desktop", "https://example.com"
-    datafile = f"{host}-{target}-{tool_name}"
-
-    def _mock(self, *args):
-        return (Path(__file__).parent / "data" / f"{datafile}-update.xml").read_text("utf-8")
-
-    monkeypatch.setattr(QtArchives, "_download_update_xml", _mock)
-
-    if is_expect_fail:
-        expect_help = [f"Please use 'aqt list-tool {host} {target} {tool_name}' to show tool variants available."]
-        with pytest.raises(NoPackageFound) as e:
-            ToolArchives(host, target, tool_name, base, arch=tool_variant_name)
-        assert e.type == NoPackageFound
-        assert tool_variant_name in str(e.value), "Message should include the missing variant"
-        assert e.value.suggested_action == expect_help
-        return
-
-    expect_json = json.loads((Path(__file__).parent / "data" / f"{datafile}-expect.json").read_text("utf-8"))
-    try:
-        expect = next(x for x in expect_json["variants_metadata"] if x["Name"] == tool_variant_name)
-    except StopIteration:
-        raise Exception("Wrong test data.")
-    expected_7z_files = set(expect["DownloadableArchives"])
-    qt_pkgs = ToolArchives(host, target, tool_name, base, arch=tool_variant_name).archives
-    url_begin = f"online/qtsdkrepository/mac_x64/{target}/{tool_name}"
-    expected_archive_url_pattern = re.compile(
-        r"^" + re.escape(url_begin) + "/(" + expect["Name"] + ")/" + re.escape(expect["Version"]) + r"(.+\.7z)$"
-    )
-
-    for pkg in qt_pkgs:
-        if not expect["Description"]:
-            assert not pkg.package_desc
-        else:
-            assert pkg.package_desc == expect["Description"]
-        url_match = expected_archive_url_pattern.match(pkg.archive_path)
-        assert url_match
-        actual_variant_name, archive_name = url_match.groups()
-        assert actual_variant_name == tool_variant_name
-        assert pkg.archive == archive_name
-        assert archive_name in expected_7z_files
-        expected_7z_files.remove(archive_name)
-    assert len(expected_7z_files) == 0, f"Failed to produce QtPackages for {expected_7z_files}"
 
 
 def to_xml(package_updates: Iterable[Dict]) -> str:
@@ -329,80 +260,6 @@ qt_5140_xml_weird_module = """
  </PackageUpdate>
 </Updates>
 """
-qt_doc_5152_xml_weird_module = """
-<Updates>
- <PackageUpdate>
-  <Name>qt.qt5.5152.doc.qtcharts</Name>
-  <DisplayName>Documentation for Qt 5.15.2 GPLv3 components (QtCharts)</DisplayName>
-  <Description>Documentation for Qt 5.15.2 GPLv3 components (QtCharts)</Description>
-  <Version>5.15.2-0-202011130724</Version>
-  <ReleaseDate>2020-11-13</ReleaseDate>
-  <DownloadableArchives>weird-qtcharts-docs.7z</DownloadableArchives>
-  <UpdateFile UncompressedSize="16802053" OS="Any" CompressedSize="8714357"/>
- </PackageUpdate>
- <PackageUpdate>
-  <Name>qt.qt5.5152.doc</Name>
-  <DisplayName>Qt 5.15.2 Documentation</DisplayName>
-  <Description>Qt 5.15.2 documentation</Description>
-  <Version>5.15.2-0-202011130724</Version>
-  <ReleaseDate>2020-11-13</ReleaseDate>
-  <Dependencies>qt.tools</Dependencies>
-  <DownloadableArchives>tqtc-docs.7z, other-docs.7z</DownloadableArchives>
-  <UpdateFile UncompressedSize="402906410" OS="Any" CompressedSize="134528625"/>
- </PackageUpdate>
-</Updates>
-"""
-qt_doc_5152_xml_no_archives = """
-<Updates>
- <PackageUpdate>
-  <Name>qt.qt5.5152.doc.qtcharts</Name>
-  <DisplayName>Documentation for Qt 5.15.2 GPLv3 components (QtCharts)</DisplayName>
-  <Description>Documentation for Qt 5.15.2 GPLv3 components (QtCharts)</Description>
-  <Version>5.15.2-0-202011130724</Version>
-  <ReleaseDate>2020-11-13</ReleaseDate>
-  <Dependencies>lots.of.stuff</Dependencies>
-  <DownloadableArchives/>
- </PackageUpdate>
- <PackageUpdate>
-  <Name>qt.qt5.5152.doc</Name>
-  <DisplayName>Qt 5.15.2 Documentation</DisplayName>
-  <Description>Qt 5.15.2 documentation</Description>
-  <Version>5.15.2-0-202011130724</Version>
-  <ReleaseDate>2020-11-13</ReleaseDate>
-  <Dependencies>lots.more.stuff</Dependencies>
-  <DownloadableArchives></DownloadableArchives>
- </PackageUpdate>
-</Updates>
-"""
-qt_example_5152_xml_module = """
-<Updates>
-<PackageUpdate>
-<Name>qt.qt5.5152.examples</Name>
-<DisplayName>Qt 5.15.2 Examples</DisplayName>
-<Description>Qt 5.15.2 Examples</Description>
-<Version>5.15.2-0-202011130614</Version>
-<ReleaseDate>2020-11-13</ReleaseDate>
-<Dependencies>qt.tools</Dependencies>
-<Virtual>true</Virtual>
-<SortingPriority>1</SortingPriority>
-<DownloadableArchives>tqtc-qt5-examples.7z, qtbase-examples.7z, qtdoc-examples.7z</DownloadableArchives>
-<UpdateFile OS="Any" UncompressedSize="150199927" CompressedSize="112808235"/>
-<SHA1>8bb69229612cc0ff129e854a9fa9834731fd584d</SHA1>
-</PackageUpdate>
-<PackageUpdate>
-<Name>qt.qt5.5152.examples.qtcharts</Name>
-<DisplayName>Examples for Qt 5.15.2 GPLv3 components (QtCharts)</DisplayName>
-<Description>Examples for Qt 5.15.2 GPLv3 components (QtCharts)</Description>
-<Version>5.15.2-0-202011130614</Version>
-<ReleaseDate>2020-11-13</ReleaseDate>
-<Virtual>true</Virtual>
-<SortingPriority>1</SortingPriority>
-<DownloadableArchives>qtcharts-examples.7z</DownloadableArchives>
-<UpdateFile OS="Any" UncompressedSize="529204" CompressedSize="52228"/>
-<SHA1>b40e53660ad4762c4867a4ebf9945029e988c01b</SHA1>
-</PackageUpdate>
-</Updates>
-"""
 
 
 def make_qt_archives(subarchives, modules, is_include_base) -> QtArchives:
@@ -419,45 +276,15 @@ def make_qt_archives(subarchives, modules, is_include_base) -> QtArchives:
     )
 
 
-def make_doc_archives(subarchives, modules, is_include_base) -> SrcDocExamplesArchives:
-    return SrcDocExamplesArchives(
-        flavor="doc",
-        os_name="mac",
-        target="desktop",
-        version="5.15.2",
-        base="www.example.com",
-        subarchives=subarchives,
-        modules=modules,
-        all_extra="all" in modules,
-        is_include_base_package=is_include_base,
-    )
-
-
-def make_example_archives(subarchives, modules, is_include_base) -> SrcDocExamplesArchives:
-    return SrcDocExamplesArchives(
-        flavor="examples",
-        os_name="linux",
-        target="desktop",
-        version="5.15.2",
-        base="www.example.com",
-        subarchives=subarchives,
-        modules=modules,
-        all_extra="all" in modules,
-        is_include_base_package=is_include_base,
-    )
-
-
 @pytest.mark.parametrize(
-    "subarchives, modules, is_include_base, xml, make_archives_fn, expect_archives",
+    "subarchives, modules, is_include_base, expect_archives",
     (
-        (["qtbase"], [], True, qt_5140_xml_weird_module, make_qt_archives, {"qtbase-mingw.7z"}),
+        (["qtbase"], [], True, {"qtbase-mingw.7z"}),
         # --archives should apply to debug_info and base, but not qtcharts module
         (
             ["qtbase"],
             ["all"],
             True,
-            qt_5140_xml_weird_module,
-            make_qt_archives,
             {"qtbase-mingw.7z", "qtbase-debug_info.7z", "weird-qtcharts.7z"},
         ),
         # don't allow archives from debug_info
@@ -465,45 +292,19 @@ def make_example_archives(subarchives, modules, is_include_base) -> SrcDocExampl
             ["qtbase"],
             ["qtcharts"],
             True,
-            qt_5140_xml_weird_module,
-            make_qt_archives,
             {"qtbase-mingw.7z", "weird-qtcharts.7z"},
         ),
         # don't include anything from base module
-        (["qtbase"], [], False, qt_5140_xml_weird_module, make_qt_archives, set()),
+        (["qtbase"], [], False, set()),
         # --archives should apply to debug_info
         (
             ["qtbase"],
             ["all"],
             False,
-            qt_5140_xml_weird_module,
-            make_qt_archives,
             {"qtbase-debug_info.7z", "weird-qtcharts.7z"},
         ),
         # don't allow archives from debug_info
-        (["qtbase"], ["qtcharts"], False, qt_5140_xml_weird_module, make_qt_archives, {"weird-qtcharts.7z"}),
-        (["tqtc"], [], True, qt_doc_5152_xml_weird_module, make_doc_archives, {"tqtc-docs.7z"}),
-        (
-            ["tqtc"],
-            ["all"],
-            True,
-            qt_doc_5152_xml_weird_module,
-            make_doc_archives,
-            {"tqtc-docs.7z", "weird-qtcharts-docs.7z"},
-        ),
-        (
-            ["tqtc"],
-            ["qtcharts"],
-            True,
-            qt_doc_5152_xml_weird_module,
-            make_doc_archives,
-            {"tqtc-docs.7z", "weird-qtcharts-docs.7z"},
-        ),
-        (["tqtc"], [], False, qt_doc_5152_xml_weird_module, make_doc_archives, set()),
-        (["tqtc"], ["all"], False, qt_doc_5152_xml_weird_module, make_doc_archives, {"weird-qtcharts-docs.7z"}),
-        (["tqtc"], ["qtcharts"], False, qt_doc_5152_xml_weird_module, make_doc_archives, {"weird-qtcharts-docs.7z"}),
-        (["qtdoc"], ["qtcharts"], False, qt_example_5152_xml_module, make_example_archives, {"qtcharts-examples.7z"}),
-        ([], [], True, qt_doc_5152_xml_no_archives, make_doc_archives, set()),
+        (["qtbase"], ["qtcharts"], False, {"weird-qtcharts.7z"}),
     ),
 )
 def test_archives_weird_module_7z_name(
@@ -511,43 +312,17 @@ def test_archives_weird_module_7z_name(
     subarchives: List[str],
     modules: List[str],
     is_include_base: bool,
-    xml: str,
-    make_archives_fn,
     expect_archives: Set[str],
 ):
-    monkeypatch.setattr("aqt.archives.getUrl", lambda *args: xml)
-    monkeypatch.setattr("aqt.archives.get_hash", lambda *args, **kwargs: hashlib.sha256(bytes(xml, "utf-8")).hexdigest())
-
-    qt_archives = make_archives_fn(subarchives, modules, is_include_base)
-    archives = {pkg.archive for pkg in qt_archives.archives}
-    assert archives == expect_archives
-    # A package counts all of its archives, the ones that --archives leaves out too, so that
-    # a part of Qt is never taken for the whole of it
-    if make_archives_fn is make_qt_archives:
-        for pkg in qt_archives.archives:
-            if pkg.archive == "qtbase-mingw.7z":
-                assert pkg.archives_of_package == 2
-
-
-def test_module_of_a_package_nobody_named(monkeypatch):
     monkeypatch.setattr("aqt.archives.getUrl", lambda *args: qt_5140_xml_weird_module)
     monkeypatch.setattr(
         "aqt.archives.get_hash",
         lambda *args, **kwargs: hashlib.sha256(bytes(qt_5140_xml_weird_module, "utf-8")).hexdigest(),
     )
-    qt_archives = make_qt_archives([], ["all"], True)
 
-    def module_of(name: str) -> str:
-        update = PackageUpdate(name, "", "", "", "5.14.0-0-1", [], [], [], [], False, False, "")
-        return qt_archives._module_of(update, ModuleToPackage({}))
-
-    assert module_of("qt.qt5.5140.win32_mingw73") == ""
-    assert module_of("qt.qt5.5140.qtcharts.win32_mingw73") == "qtcharts"
-    assert module_of("qt.qt5.5140.addons.qtcharts.win32_mingw73") == "qtcharts"
-    assert module_of("qt.qt5.5140.debug_info.win32_mingw73") == "debug_info"
-    # The debug files of an add-on are a module of their own, named as list-qt names it
-    assert module_of("qt.qt5.5140.addons.qt3d.debug_information.win32_mingw73") == "qt3d.debug_information"
-    assert module_of("extensions.qtpdf.5140.win32_mingw73") == "qtpdf"
+    qt_archives = make_qt_archives(subarchives, modules, is_include_base)
+    archives = {pkg.archive for pkg in qt_archives.archives}
+    assert archives == expect_archives
 
 
 @pytest.mark.parametrize(
@@ -584,29 +359,6 @@ def test_parse_updates(in_file: str, expect_out_file: str):
                     assert count == len(expect["AutoDependOn"])
                     for item in entry.dependencies:
                         assert item in [expect["Dependencies"]]
-
-
-@pytest.mark.parametrize(
-    "target,base,in_file,tool_file,expect",
-    [
-        (
-            "qt.qt6.620.qt5compat.android_armv7",
-            "https://download.qt.io/online/qtsdkrepository/windows_x86/android/",
-            "windows-620-android-armv7-update.xml",
-            "windows-desktop-tools-qtcreator-updates.xml",
-            "qt.tools.qtcreator",
-        ),
-    ],
-)
-def test_parse_and_get_packages(target: str, base, in_file: str, tool_file: str, expect: str):
-    xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
-    tool = (Path(__file__).parent / "data" / tool_file).read_text("utf-8")
-    update_xml = Updates.fromstring(base, xml)
-    tool_xml = Updates.fromstring(base, tool)
-    update_xml.merge(tool_xml)
-    packages = update_xml.get_depends(target)
-    assert expect in packages
-    assert len(packages) == 5
 
 
 @pytest.mark.parametrize(
@@ -707,8 +459,6 @@ def test_install_versioned_extensions(monkeypatch, modules, all_extra, expected,
     for ext, version in expected.items():
         package_name = f"extensions.{ext}.6120.{version}.{arch}"
         package = next(p for p in archives if p.pkg_update_name == package_name)
-        # An extension is recorded under its name alone, with or without a version asked for
-        assert package.module == ext
         assert package.archive_path == (
             f"online/qtsdkrepository/windows_x86/extensions/{ext}/6120/{version}/msvc2022_64/"
             f"{package_name}/6.12.0-123test.7z"
@@ -799,19 +549,12 @@ def allow_missing_hash():
     Settings.set_allow_missing_hash_for_session(False)
 
 
-@pytest.mark.parametrize(
-    "archives_class, init_args",
-    (
-        (QtArchives, ("windows", "desktop", "5.14.0", "win64_mingw73", Settings.baseurl)),
-        (ToolArchives, ("windows", "desktop", "tools_qtifw", Settings.baseurl)),
-    ),
-)
-def test_update_xml_without_checksum_is_an_error(monkeypatch, windows_5140_xml, archives_class, init_args):
+def test_update_xml_without_checksum_is_an_error(monkeypatch, windows_5140_xml):
     monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: windows_5140_xml)
     monkeypatch.setattr("aqt.archives.get_hash", _no_checksum)
 
     with pytest.raises(MissingChecksumError) as error:
-        archives_class(*init_args)
+        QtArchives("windows", "desktop", "5.14.0", "win64_mingw73", Settings.baseurl)
     assert "could not be downloaded, so the file cannot be checked" in format(error.value)
     assert "--UNSAFE-allow-missing-hash" in format(error.value)
 
