@@ -92,18 +92,48 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install .
-      - name: Install Qt, add a module, and check Qt Creator listing/resolution
+      - name: Install a Qt, its documentation and a module, remove them again, and resolve Qt Creator
         shell: bash
         run: |
           set -euo pipefail
+          installed() { aqt list-installed -O qt | tr -d '\r'; }
+          qmake_says() { "qt/$QT/$FOLDER/bin/qmake" -query "$1" | tr -d '\r'; }
+          # Every folder qmake reports is there, but for those of what aqt installs nothing into
+          folders_exist() {
+            "qt/$QT/$FOLDER/bin/qmake" -query | tr -d '\r' | while IFS=: read -r name folder; do
+              case "$name" in
+                QT_INSTALL_CONFIGURATION | QT_INSTALL_DEMOS | QT_INSTALL_EXAMPLES | QT_INSTALL_TESTS) ;;
+                QT_INSTALL_* | QT_HOST_*)
+                  test -d "$folder" || { echo "qmake reports $name=$folder, which does not exist"; exit 1; }
+                  ;;
+              esac
+            done
+          }
           aqt version
 
           aqt install-qt "$HOST" desktop "$QT" "$ARCH" -m qtimageformats -O qt
-          test "$("qt/$QT/$FOLDER/bin/qmake" -query QT_VERSION | tr -d '\r')" = "$QT"
+          test "$(installed)" = "$QT/$FOLDER qtimageformats"
+          test "$(qmake_says QT_VERSION)" = "$QT"
+          folders_exist
+
+          aqt install-doc "$QT" --archives qt5 qtcore -O qt
+          case "$(qmake_says QT_INSTALL_DOCS)" in */qt/Docs/Qt-"$QT") ;; *) exit 1 ;; esac
+          test -f "qt/Docs/Qt-$QT/global/qt-module-defaults.qdocconf"
+          test -f "qt/Docs/Qt-$QT/qtcore/qtcore.index"
+          folders_exist
 
           aqt install-qt "$HOST" desktop "$QT" "$ARCH" -m qtimageformats qtshadertools -O qt 2>&1 | tee add.log
           grep -q "Already installed: qtbase" add.log
           test "$(grep -c "Finished installation of " add.log)" = 1
+          test "$(installed)" = "$QT/$FOLDER qtimageformats qtshadertools"
+
+          aqt uninstall-qt "$HOST" desktop "$QT" "$ARCH" -m qtshadertools -O qt
+          test "$(installed)" = "$QT/$FOLDER qtimageformats"
+          test "$(qmake_says QT_VERSION)" = "$QT"
+
+          aqt uninstall-qt "$HOST" desktop "$QT" "$ARCH" -O qt
+          test -z "$(installed)"
+          test ! -e "qt/$QT"
 
           aqt list-qtcreator | grep -q "$QTC"
           aqt install-qtcreator "$HOST" "$QTC" --dry-run

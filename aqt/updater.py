@@ -25,14 +25,13 @@
 import os
 import re
 import stat
-import subprocess
 from logging import getLogger
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 from aqt.archives import TargetConfig
 from aqt.exceptions import UpdaterError
-from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, SimpleSpec, Version
+from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, Version
 
 dir_for_version = QtRepoProperty.dir_for_version
 
@@ -55,25 +54,6 @@ UNPATCHED_CMAKE_PATH_PATTERN = re.compile(
     r"/Applications/CMake\.app/Contents/bin/cmake|[Cc]:[/\\]CMake[/\\]bin[/\\]cmake\.exe|/opt/cmake-[^/\s\"']+/bin/cmake"
 )
 
-CROSS_COMPILED_ARCHES = frozenset(
-    {
-        "ios",
-        "ios_device",
-        "ios_simulator_arm64",
-        "ios_simulator_x86_64",
-        "android",
-        "android_x86_64",
-        "android_arm64_v8a",
-        "android_x86",
-        "android_armv7",
-        "wasm_32",
-        "wasm_singlethread",
-        "wasm_multithread",
-        "win64_msvc2019_arm64",
-        "win64_msvc2022_arm64_cross_compiled",
-    }
-)
-
 UNIX_EXECUTABLE_SCRIPTS: Tuple[str, ...] = (
     "bin/qmake",
     "bin/qmake6",
@@ -86,10 +66,6 @@ UNIX_EXECUTABLE_SCRIPTS: Tuple[str, ...] = (
     "libexec/qt-cmake-standalone-test",
     "src/3rdparty/gradle/gradlew",
 )
-
-
-def unpatched_paths() -> List[str]:
-    return [f"{p}\\" if "\\" in p else f"{p}/" for p in UNPATCHED_PREFIXES]
 
 
 def _cmake_path(*parts: Union[str, Path]) -> str:
@@ -110,11 +86,22 @@ def _replace_in_non_comment_lines(text: str, replacer: Callable[[str], str]) -> 
 
 
 def _is_cross_compiled(target: TargetConfig) -> bool:
-    return (
-        target.arch in CROSS_COMPILED_ARCHES
-        or target.arch.endswith("_cross_compiled")
-        or target.target in ("android", "ios", "wasm")
-    )
+    return target.target in ("android", "ios", "wasm") or target.arch.endswith("_cross_compiled")
+
+
+def _documentation_folder(base_dir: Union[str, Path], qt_version: str) -> Path:
+    """The folder Qt's documentation of a version is installed into, as `install-doc` and Qt's
+    Maintenance Tool do it."""
+    return Path(base_dir) / "Docs" / f"Qt-{qt_version}"
+
+
+def _qt_conf_text(base_dir: Union[str, Path], qt_version: str) -> str:
+    """What a build's qt.conf holds. It names the documentation only when that is installed:
+    without it, Qt looks in the build's own doc folder, which holds qdoc's settings."""
+    text = "[Paths]\nPrefix=..\n"
+    if _documentation_folder(base_dir, qt_version).is_dir():
+        text += f"Documentation=../../Docs/Qt-{qt_version}\n"
+    return text
 
 
 def _host_mkspec(os_name: str, desktop_arch_dir: str) -> str:
@@ -152,31 +139,6 @@ class Updater:
     def __init__(self, prefix: Path, logger) -> None:
         self.logger = logger
         self.prefix = prefix
-        self.qmake_path: Optional[Path] = None
-        self.qconfigs: Dict[str, str] = {}
-
-    def _patch_binfile(self, file: Path, key: bytes, newpath: bytes) -> None:
-        """Patch binary file with key/value"""
-        st = file.stat()
-        data = file.read_bytes()
-        idx = data.find(key)
-        if idx < 0:
-            return
-        assert len(newpath) < 256, "Qt Prefix path is too long(255)."
-        oldlen = data[idx + len(key) :].find(b"\0")
-        assert oldlen >= 0
-        value = newpath + b"\0" * (oldlen - len(newpath))
-        data = data[: idx + len(key)] + value + data[idx + len(key) + len(value) :]
-        file.write_bytes(data)
-        os.chmod(str(file), st.st_mode)
-
-    def _append_string(self, file: Path, val: str) -> None:
-        """Append string to file"""
-        st = file.stat()
-        data = file.read_text("UTF-8")
-        data += val
-        file.write_text(data, "UTF-8")
-        os.chmod(str(file), st.st_mode)
 
     def _patch_textfile(
         self, file: Path, old: Union[str, re.Pattern[str]], new: str, *, is_executable: bool = False
@@ -217,27 +179,6 @@ class Updater:
             for path in sorted(root.rglob(pattern)):
                 if not path.is_symlink() and path.is_file():
                     yield path
-
-    def _detect_qmake(self) -> bool:
-        """detect Qt configurations from qmake."""
-        for qmake_path in [
-            self.prefix.joinpath("bin", "qmake"),
-            self.prefix.joinpath("bin", "qmake.exe"),
-        ]:
-            if not qmake_path.exists():
-                continue
-            try:
-                result = subprocess.run([str(qmake_path), "-query"], stdout=subprocess.PIPE)
-            except (subprocess.SubprocessError, IOError, OSError):
-                return False
-            if result.returncode == 0:
-                self.qmake_path = qmake_path
-                for line in result.stdout.splitlines():
-                    vals = line.decode("UTF-8").split(":", 1)
-                    if len(vals) == 2:
-                        self.qconfigs[vals[0]] = vals[1]
-                return True
-        return False
 
     def patch_prl(self, oldvalue: Optional[str] = None) -> None:
         def replacer(data: str) -> str:
@@ -443,31 +384,7 @@ class Updater:
             if (mode & exec_bits) != exec_bits:
                 os.chmod(str(script), mode | exec_bits)
 
-    def patch_qmake(self) -> None:
-        """Patch to qmake binary"""
-        if self._detect_qmake():
-            if self.qmake_path is None:
-                return
-            self.logger.info("Patching {}".format(str(self.qmake_path)))
-            self._patch_binfile(
-                self.qmake_path,
-                key=b"qt_prfxpath=",
-                newpath=bytes(str(self.prefix), "UTF-8"),
-            )
-            self._patch_binfile(
-                self.qmake_path,
-                key=b"qt_epfxpath=",
-                newpath=bytes(str(self.prefix), "UTF-8"),
-            )
-            self._patch_binfile(
-                self.qmake_path,
-                key=b"qt_hpfxpath=",
-                newpath=bytes(str(self.prefix), "UTF-8"),
-            )
-
-    def patch_qt_scripts(
-        self, base_dir: str, version_dir: str, os_name: str, desktop_arch_dir: str, version: Version
-    ) -> None:
+    def patch_qt_scripts(self, base_dir: str, version_dir: str, os_name: str, desktop_arch_dir: str) -> None:
         is_windows = os_name.startswith("windows")
         sep = "\\" if is_windows else "/"
         patched = sep.join([base_dir, version_dir, desktop_arch_dir, "bin"])
@@ -493,38 +410,14 @@ class Updater:
                 self._patch_textfile(script_path, UNPATCHED_BIN_PATTERN, patched, is_executable=not is_windows)
                 self._patch_textfile(script_path, existing_host_bin, patched, is_executable=not is_windows)
 
-        patch_script("qmake")
-        if version >= Version("6.2.2"):
-            patch_script("qtpaths")
-        if version >= Version("6.5.0"):
-            patch_script("qmake6")
-            patch_script("qtpaths6")
-
-    def patch_qtcore(self, target: TargetConfig) -> None:
-        """patch to QtCore"""
-        if target.os_name == "mac":
-            lib_dir = self.prefix.joinpath("lib", "QtCore.framework")
-            components = ["QtCore", "QtCore_debug"]
-        elif target.os_name.startswith("linux"):
-            lib_dir = self.prefix.joinpath("lib")
-            components = ["libQt5Core.so"]
-        elif target.os_name.startswith("windows"):
-            lib_dir = self.prefix.joinpath("bin")
-            components = ["Qt5Cored.dll", "Qt5Core.dll"]
-        else:
-            return
-        for component in components:
-            if lib_dir.joinpath(component).exists():
-                qtcore_path = lib_dir.joinpath(component).resolve()
-                self.logger.info("Patching {}".format(qtcore_path))
-                newpath = bytes(str(self.prefix), "UTF-8")
-                self._patch_binfile(qtcore_path, b"qt_prfxpath=", newpath)
+        for script_name in ("qmake", "qtpaths", "qmake6", "qtpaths6"):
+            patch_script(script_name)
 
     def make_qtconf(
         self, base_dir: str, qt_version: str, arch_dir: str, os_name: str = "", *, require_bin: bool = True
     ) -> None:
-        """Prepare bin/qt.conf (and libexec/qt.conf on Unix), matching Qt Maintenance Tool."""
-        content = f"[Paths]\nPrefix=..\nExamples=../../Examples/Qt-{qt_version}\nDocumentation=../../Docs/Qt-{qt_version}\n"
+        """Prepare bin/qt.conf (and libexec/qt.conf on Unix), as Qt's Maintenance Tool does."""
+        content = _qt_conf_text(base_dir, qt_version)
         qt_dir = Path(base_dir, qt_version, arch_dir)
         bin_dir = qt_dir / "bin"
         if require_bin or bin_dir.is_dir():
@@ -545,19 +438,6 @@ class Updater:
             f.write("cd /D {}\n".format(os.path.join(base_dir, qt_version, arch_dir)))
             f.write("echo Remember to call vcvarsall.bat to complete environment setup!\n")
 
-    def set_license(self, base_dir: str, qt_version: str, arch_dir: str) -> None:
-        """Update qconfig.pri as OpenSource"""
-        with open(os.path.join(base_dir, qt_version, arch_dir, "mkspecs", "qconfig.pri"), "r+", encoding="UTF-8") as f:
-            lines = f.readlines()
-            f.seek(0)
-            f.truncate()
-            for line in lines:
-                if line.startswith("QT_EDITION ="):
-                    line = "QT_EDITION = OpenSource\n"
-                if line.startswith("QT_LICHECK ="):
-                    line = "QT_LICHECK =\n"
-                f.write(line)
-
     def patch_target_qt_conf(
         self, base_dir: str, qt_version: str, arch_dir: str, os_name: str, desktop_arch_dir: str
     ) -> None:
@@ -574,16 +454,24 @@ class Updater:
         old_hostprefix = re.compile(r"^HostPrefix=\.\./\.\./[^\r\n]*$", flags=re.MULTILINE)
         old_hostdata = re.compile(r"^HostData=(?:target|\.\./[^\r\n]*)$", flags=re.MULTILINE)
         old_hostspec = re.compile(r"^HostSpec=[^\r\n]*$", flags=re.MULTILINE)
-        old_docs = re.compile(r"^Documentation=doc$", flags=re.MULTILINE)
-        old_examples = re.compile(r"^Examples=examples$", flags=re.MULTILINE)
 
         self._patch_textfile(target_qt_conf, old_host_lib_execs, f"HostLibraryExecutables={new_host_lib_execs}")
         self._patch_textfile(target_qt_conf, old_target_prefix, new_targetprefix)
         self._patch_textfile(target_qt_conf, old_hostprefix, new_hostprefix)
         self._patch_textfile(target_qt_conf, old_hostdata, new_hostdata)
         self._patch_textfile(target_qt_conf, old_hostspec, new_hostspec)
-        self._patch_textfile(target_qt_conf, old_docs, f"Documentation=../../Docs/Qt-{qt_version}")
-        self._patch_textfile(target_qt_conf, old_examples, f"Examples=../../Examples/Qt-{qt_version}")
+        self.patch_target_qt_conf_documentation(base_dir, qt_version)
+
+    def patch_target_qt_conf_documentation(self, base_dir: str, qt_version: str) -> None:
+        """Names the version's documentation in target_qt.conf when it is installed, and the
+        build's own doc folder, as Qt ships the file, when it is not."""
+        # Either the value Qt ships or the one this method wrote, so another value stays
+        old_docs = re.compile(r"^Documentation=(?:doc|\.\./\.\./Docs/Qt-[^\r\n]*)$", flags=re.MULTILINE)
+        has_docs = _documentation_folder(base_dir, qt_version).is_dir()
+        new_docs = f"Documentation=../../Docs/Qt-{qt_version}" if has_docs else "Documentation=doc"
+        self._patch_textfile_if_changed(
+            self.prefix / "bin" / "target_qt.conf", lambda data: old_docs.sub(lambda _match: new_docs, data)
+        )
 
     def patch_qdevice_file(self, base_dir: str, qt_version: str, arch_dir: str, os_name: str) -> None:
         """Qt 6.4.1+ specific, but it should not hurt anything if `mkspecs/qdevice.pri` does not exist"""
@@ -609,7 +497,7 @@ class Updater:
             return
         try:
             updater = Updater(prefix, logger)
-            is_cross = _is_cross_compiled(target) and version >= Version("6.0.0")
+            is_cross = _is_cross_compiled(target)
             desktop_arch_dir = installed_desktop_arch_dir if is_cross else None
             updater.patch_pkgconfig(os_name=os_name)
             updater.patch_libtool(os_name=os_name)
@@ -633,8 +521,8 @@ class Updater:
     @classmethod
     def update(cls, target: TargetConfig, base_path: Path, installed_desktop_arch_dir: Optional[str]) -> None:
         """
-        Make Qt configuration files, qt.conf and qconfig.pri, and patch scripts,
-        CMake files, pkg-config, libtool, .prl, .pri, and Qt5 binaries.
+        Make a build's qt.conf, and patch its scripts and its CMake, pkg-config, libtool, .prl
+        and .pri files.
 
         :param installed_desktop_arch_dir:  This is the path to a desktop Qt installation, like `Qt/6.3.0/mingw_win64`.
                                             This may or may not contain an actual desktop Qt installation.
@@ -655,8 +543,6 @@ class Updater:
             updater = Updater(prefix, logger)
             if not _is_cross_compiled(target):  # desktop version
                 updater.make_qtconf(base_dir, version_dir, arch_dir, os_name=os_name)
-                if version < Version("6.0.0"):
-                    updater.patch_qmake()
                 updater.patch_pkgconfig(os_name=os_name)
                 updater.patch_libtool(os_name=os_name)
                 updater.patch_prl()
@@ -666,14 +552,7 @@ class Updater:
                 updater.patch_qt_configure_module(os_name)
                 if target.os_name.startswith("windows"):
                     updater.make_qtenv2(base_dir, version_dir, arch_dir)
-                if version < Version("6.0.0"):
-                    updater.set_license(base_dir, version_dir, arch_dir)
-                if version < Version("5.14.0"):
-                    updater.patch_qtcore(target)
-            elif version in SimpleSpec(">=5.0,<6.0"):
-                updater.patch_qmake()
-                updater.set_license(base_dir, version_dir, arch_dir)
-            else:  # qt6 mobile, wasm, or msvc-arm64
+            else:  # mobile, wasm, or the cross-compiled msvc-arm64
                 if installed_desktop_arch_dir is not None:
                     desktop_arch_dir = installed_desktop_arch_dir
                 else:
@@ -681,7 +560,7 @@ class Updater:
                     meta = MetadataFactory(ArchiveId("qt", os_name, "desktop"))
                     desktop_arch_dir = meta.fetch_default_desktop_arch(version, is_msvc="msvc" in target.arch)
 
-                updater.patch_qt_scripts(base_dir, version_dir, target.os_name, desktop_arch_dir, version)
+                updater.patch_qt_scripts(base_dir, version_dir, target.os_name, desktop_arch_dir)
                 updater.patch_target_qt_conf(base_dir, version_dir, arch_dir, target.os_name, desktop_arch_dir)
                 updater.patch_qdevice_file(base_dir, version_dir, arch_dir, target.os_name)
                 updater.make_qtconf(base_dir, version_dir, arch_dir, os_name=os_name, require_bin=False)
@@ -704,5 +583,27 @@ class Updater:
                 updater.patch_pkgconfig(os_name=os_name)
                 updater.patch_libtool(os_name=os_name)
                 updater.patch_prl()
+        except IOError as e:
+            raise UpdaterError(f"Updater caused an IO error: {e}") from e
+
+    @classmethod
+    def update_documentation_path(cls, base_path: Path, version: Version) -> None:
+        """Points every build of a version at the version's documentation, or back at the build's
+        own doc folder when the documentation is not installed: in the qt.conf files the build
+        has, and in a cross-compiled build's target_qt.conf."""
+        logger = getLogger("aqt.updater")
+        base_path = Path(os.path.abspath(base_path))
+        version_dir = dir_for_version(version)
+        try:
+            for build in sorted(base_path.joinpath(version_dir).glob("*")):
+                if build.is_symlink() or not build.is_dir():
+                    continue
+                updater = Updater(build, logger)
+                for conf in (build / "bin" / "qt.conf", build / "libexec" / "qt.conf"):
+                    if conf.is_file():
+                        updater._patch_textfile_if_changed(conf, lambda _old: _qt_conf_text(base_path, version_dir))
+                target_qt_conf = build / "bin" / "target_qt.conf"
+                if target_qt_conf.is_file():
+                    updater.patch_target_qt_conf_documentation(str(base_path), version_dir)
         except IOError as e:
             raise UpdaterError(f"Updater caused an IO error: {e}") from e

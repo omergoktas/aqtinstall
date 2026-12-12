@@ -26,44 +26,52 @@ def test_cli_help(capsys):
     assert expected_help(out)
 
 
+def _repository_listing(host: str, target: str) -> str:
+    """The host's data file, plus a folder for Qt 6.12.0, since the data files list no Qt 6.8 or newer."""
+    listing = (Path(__file__).parent / "data" / f"{host}-{target}.html").read_text("utf-8")
+    return listing + '<a href="qt6_6120/">qt6_6120/</a>'
+
+
 @pytest.mark.parametrize(
-    "host, target, arch, version_or_spec, expected_version, is_bad_spec",
+    "host, target, version_or_spec, expected_version, is_bad_spec",
     (
-        ("windows", "desktop", "wasm_32", "6.1", None, False),
-        ("windows", "desktop", "wasm_32", "5.12", None, False),
-        ("windows", "desktop", "wasm_32", "5.13", Version("5.13.2"), False),
-        ("windows", "desktop", "wasm_32", "5", Version("5.15.2"), False),
-        ("windows", "desktop", "wasm_32", "<5.14.5", Version("5.14.2"), False),
-        ("windows", "desktop", "mingw32", "6.0", Version("6.0.3"), False),
-        ("windows", "desktop", "mingw32", "bad spec", None, True),
-        ("windows", "android", "android_x86", "6", Version("6.1.0"), False),
-        ("windows", "desktop", "android_x86", "6", Version("6.5.0"), False),  # does not validate arch
-        ("windows", "desktop", "android_fake", "6", Version("6.5.0"), False),  # does not validate arch
+        ("windows", "desktop", "6.12.1", Version("6.12.1"), False),
+        ("windows", "desktop", "6", Version("6.12.0"), False),
+        ("windows", "desktop", "6.12", Version("6.12.0"), False),
+        ("windows", "desktop", "6.14", None, False),
+        ("windows", "desktop", "bad spec", None, True),
+        ("windows", "android", "6", Version("6.12.0"), False),
     ),
 )
 def test_cli_determine_qt_version(
-    monkeypatch, host, target, arch, version_or_spec: str, expected_version: Version, is_bad_spec: bool
+    monkeypatch, host, target, version_or_spec: str, expected_version: Version, is_bad_spec: bool
 ):
-    _html = (Path(__file__).parent / "data" / f"{host}-{target}.html").read_text("utf-8")
+    _html = _repository_listing(host, target)
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args, **kwargs: _html)
     cli = Cli()
     cli._setup_settings()
 
     if is_bad_spec:
         with pytest.raises(CliInputError) as e:
-            Cli._determine_qt_version(version_or_spec, host, target, arch)
+            Cli._determine_qt_version(version_or_spec, host, target)
         assert e.type == CliInputError
         assert format(e.value) == f"Invalid version or SimpleSpec: '{version_or_spec}'\n" + SimpleSpec.usage()
     elif not expected_version:
         with pytest.raises(CliInputError) as e:
-            Cli._determine_qt_version(version_or_spec, host, target, arch)
+            Cli._determine_qt_version(version_or_spec, host, target)
         assert e.type == CliInputError
-        expect_msg = f"No versions of Qt exist for spec={version_or_spec} with host={host}, target={target}, arch={arch}"
+        expect_msg = f"No versions of Qt exist for spec={version_or_spec} with host={host}, target={target}"
         actual_msg = format(e.value)
         assert actual_msg == expect_msg
     else:
-        ver = Cli._determine_qt_version(version_or_spec, host, target, arch)
+        ver = Cli._determine_qt_version(version_or_spec, host, target)
         assert ver == expected_version
+
+
+def test_cli_determine_qt_version_refuses_qt_older_than_6_8():
+    with pytest.raises(CliInputError) as e:
+        Cli._determine_qt_version("6.7.3", "mac", "desktop")
+    assert format(e.value) == "This aqt installs Qt 6.8.0 and newer; Qt 6.7.3 is older than that."
 
 
 @pytest.mark.parametrize(
@@ -96,24 +104,23 @@ def test_cli_invalid_version(capsys, invalid_version):
 
 
 @pytest.mark.parametrize(
-    "version, allow_latest, allow_empty, allow_minus, expect_ok",
+    "version, allow_latest, allow_empty, expect_ok",
     (
-        ("1.2.3", False, False, False, True),
-        ("1.2.", False, False, False, False),
-        ("latest", True, False, False, True),
-        ("latest", False, False, False, False),
-        ("", False, True, False, True),
-        ("", False, False, False, False),
-        ("1.2.3-0-123", False, False, True, True),
-        ("1.2.3-0-123", False, False, False, False),
+        ("1.2.3", False, False, True),
+        ("1.2.", False, False, False),
+        ("latest", True, False, True),
+        ("latest", False, False, False),
+        ("", False, True, True),
+        ("", False, False, False),
+        ("1.2.3-0-123", False, False, False),
     ),
 )
-def test_cli_validate_version(version: str, allow_latest: bool, allow_empty: bool, allow_minus: bool, expect_ok: bool):
+def test_cli_validate_version(version: str, allow_latest: bool, allow_empty: bool, expect_ok: bool):
     if expect_ok:
-        Cli._validate_version_str(version, allow_latest=allow_latest, allow_empty=allow_empty, allow_minus=allow_minus)
+        Cli._validate_version_str(version, allow_latest=allow_latest, allow_empty=allow_empty)
     else:
         with pytest.raises(CliInputError) as err:
-            Cli._validate_version_str(version, allow_latest=allow_latest, allow_empty=allow_empty, allow_minus=allow_minus)
+            Cli._validate_version_str(version, allow_latest=allow_latest, allow_empty=allow_empty)
         assert err.type == CliInputError
 
 
@@ -133,20 +140,19 @@ def test_cli_check_mirror():
         ("impossible_arch", "windows", "desktop", "6.2.0", "impossible_arch"),
         ("", "windows", "desktop", "6.2.0", None),
         (None, "windows", "desktop", "6.2.0", None),
-        (None, "linux", "desktop", "6.2.0", "gcc_64"),
+        (None, "linux", "desktop", "6.8.0", "linux_gcc_64"),
         (None, "mac", "desktop", "6.2.0", "clang_64"),
         (None, "mac", "ios", "6.2.0", "ios"),
-        (None, "mac", "android", "6.2.0", "android"),
-        (None, "mac", "android", "5.12.0", None),
+        (None, "mac", "android", "6.8.0", None),
         (None, "windows_arm64", "desktop", "6.8.0", "win64_msvc2022_arm64"),
         # SimpleSpec instead of Version
         ("impossible_arch", "windows", "desktop", "6.2", "impossible_arch"),
         ("", "windows", "desktop", "6.2", None),
         (None, "windows", "desktop", "6.2", None),
-        (None, "linux", "desktop", "6.2", "gcc_64"),
+        (None, "linux", "desktop", "6.8", "linux_gcc_64"),
         (None, "mac", "desktop", "6.2", "clang_64"),
         (None, "mac", "ios", "6.2", "ios"),
-        (None, "mac", "android", "6.2", None),  # No way to determine arch for android target w/o version
+        (None, "mac", "android", "6.2", None),
         (None, "windows_arm64", "desktop", "6.8", "win64_msvc2022_arm64"),
     ),
 )
@@ -170,17 +176,17 @@ def test_set_arch(arch: Optional[str], host: str, target: str, version: str, exp
             True,
         ),
         (
-            "install-qt mac ios 6.2.0 --noarchives",
+            "install-qt mac ios 6.8.0 --noarchives",
             "When `--noarchives` is set, the `--modules` option is mandatory.",
             False,
         ),
         (
-            "install-qt mac ios 6.2.0 --noarchives --archives",
+            "install-qt mac ios 6.8.0 --noarchives --archives",
             "When `--noarchives` is set, the `--modules` option is mandatory.",
             False,
         ),
         (
-            "install-qt mac ios 6.2.0 --noarchives --archives --modules qtcharts",
+            "install-qt mac ios 6.8.0 --noarchives --archives --modules qtcharts",
             "Options `--archives` and `--noarchives` are mutually exclusive.",
             False,
         ),
@@ -275,21 +281,21 @@ def test_cli_choose_archive_dest(
             ["gcc_64"],
             {"instruct": None, "use_dir": "gcc_64"},
         ),
-        (  # MSVC arm64: points to msvc2019_64
+        (  # MSVC arm64: points to msvc2022_64
             "windows",
             "desktop",
-            "win64_msvc2019_arm64",
-            ["win64_mingw", "win64_msvc2019_64", "win64_msvc2019_arm64", "wasm_singlethread", "wasm_multithread"],
+            "win64_msvc2022_arm64",
+            ["win64_mingw", "win64_msvc2022_64", "win64_msvc2022_arm64", "wasm_singlethread", "wasm_multithread"],
             ["mingw128_32"],
-            {"instruct": "win64_msvc2019_64", "use_dir": "msvc2019_64"},
+            {"instruct": "win64_msvc2022_64", "use_dir": "msvc2022_64"},
         ),
         (  # MSVC arm64 with correct target already installed
             "windows",
             "desktop",
-            "win64_msvc2019_arm64",
-            ["win64_mingw", "win64_msvc2019_64", "win64_msvc2019_arm64", "wasm_singlethread", "wasm_multithread"],
-            ["msvc2019_64"],
-            {"instruct": None, "use_dir": "msvc2019_64"},
+            "win64_msvc2022_arm64",
+            ["win64_mingw", "win64_msvc2022_64", "win64_msvc2022_arm64", "wasm_singlethread", "wasm_multithread"],
+            ["msvc2022_64"],
+            {"instruct": None, "use_dir": "msvc2022_64"},
         ),
     ),
 )
@@ -306,7 +312,7 @@ def test_get_host_desktop_archdir(
     monkeypatch.setattr(MetadataFactory, "fetch_arches", lambda *args: mocked_arches)
     monkeypatch.setattr(Cli, "run", lambda *args: 0)
 
-    version = "6.2.3"
+    version = "6.12.1"
     cli = Cli()
     cli._setup_settings()
 
@@ -430,6 +436,11 @@ def test_cli_install_qt_by_folder(monkeypatch, capsys, folder: str, target: str,
             "Leave out 'linux_gcc_arm64', or give a host in place of the folder.",
         ),
         (
+            "uninstall-qt gcc_arm64 desktop 6.12.0 linux_gcc_arm64",
+            "The Qt folder 'gcc_arm64' names the architecture already. "
+            "Leave out 'linux_gcc_arm64', or give a host in place of the folder.",
+        ),
+        (
             "install-qt gcc_arm64 desktop 6.12",
             "A Qt folder belongs to one version of Qt, so give the version in full, such as 6.12.0, in place of '6.12'.",
         ),
@@ -437,6 +448,11 @@ def test_cli_install_qt_by_folder(monkeypatch, capsys, folder: str, target: str,
             "install-qt gcc_arm64 android 6.12.0",
             "'gcc_arm64' is neither a host (linux, linux_arm64, mac, windows, windows_arm64, all_os) "
             "nor the folder of a Qt 6.12.0 build for the target android.",
+        ),
+        (
+            "uninstall-qt android_x86 desktop 6.12.0",
+            "'android_x86' is neither a host (linux, linux_arm64, mac, windows, windows_arm64, all_os) "
+            "nor the folder of a Qt 6.12.0 build for the target desktop.",
         ),
         (
             "install-qt ios desktop 6.12.0",

@@ -23,18 +23,18 @@ def setup_settings():
     "target_config, expected_err_pattern",
     (
         (
-            TargetConfig("5.15.2", "desktop", "win64_msvc2019_64", "windows"),
+            TargetConfig("6.12.1", "desktop", "win64_msvc2022_64", "windows"),
             re.compile(
                 r"Updater caused an IO error: .*No such file or directory: "
                 # '.*' wildcard used to match path separators on windows/*nix
-                r".*5\.15\.2.*msvc2019_64.*bin.*qt.conf.*"
+                r".*6\.12\.1.*msvc2022_64.*bin.*qt.conf.*"
             ),
         ),
     ),
 )
-def test_updater_update_license_io_error(monkeypatch, target_config: TargetConfig, expected_err_pattern: re.Pattern):
+def test_updater_update_io_error(monkeypatch, target_config: TargetConfig, expected_err_pattern: re.Pattern):
     """
-    All of these tests will raise IOError when they attempt to patch the license file.
+    All of these tests will raise IOError when they attempt to write the qt.conf file.
     """
     with pytest.raises(UpdaterError) as err:
         with TemporaryDirectory() as empty_dir:
@@ -82,9 +82,10 @@ def test_patch_target_qt_conf_run_twice_leaves_the_file_as_the_first_run_left_it
         ("windows", "llvm-mingw_64", "win32-clang-g++", "./bin"),
     ],
 )
-def test_patch_target_qt_conf_patches_hostspec_docs_and_examples(
+def test_patch_target_qt_conf_patches_hostspec_and_documentation(
     tmp_path, os_name, desktop_arch_dir, expected_host_spec, expected_lib_execs
 ):
+    (tmp_path / "Docs" / "Qt-6.12.1").mkdir(parents=True)
     prefix = tmp_path / "6.12.1" / "android_arm64_v8a"
     (prefix / "bin").mkdir(parents=True)
     target_qt_conf = prefix / "bin" / "target_qt.conf"
@@ -113,7 +114,7 @@ def test_patch_target_qt_conf_patches_hostspec_docs_and_examples(
         "[Paths]\n"
         "Prefix=../\n"
         "Documentation=../../Docs/Qt-6.12.1\n"
-        "Examples=../../Examples/Qt-6.12.1\n"
+        "Examples=examples\n"
         f"HostPrefix=../../{desktop_arch_dir}\n"
         f"HostLibraryExecutables={expected_lib_execs}\n"
         "HostData=../android_arm64_v8a\n"
@@ -123,7 +124,33 @@ def test_patch_target_qt_conf_patches_hostspec_docs_and_examples(
     assert target_qt_conf.read_text("UTF-8") == first
 
 
-def test_make_qtconf_writes_bin_and_libexec_with_docs_and_examples(tmp_path):
+@pytest.mark.parametrize(
+    "docs_installed, before, after",
+    (
+        (True, "Documentation=doc\n", "Documentation=../../Docs/Qt-6.12.1\n"),
+        (False, "Documentation=../../Docs/Qt-6.12.1\n", "Documentation=doc\n"),
+        (True, "Documentation=/some/where\n", "Documentation=/some/where\n"),
+        (False, "Documentation=/some/where\n", "Documentation=/some/where\n"),
+    ),
+)
+def test_patch_target_qt_conf_documentation(tmp_path, docs_installed, before, after):
+    if docs_installed:
+        (tmp_path / "Docs" / "Qt-6.12.1").mkdir(parents=True)
+    prefix = tmp_path / "6.12.1" / "android_arm64_v8a"
+    (prefix / "bin").mkdir(parents=True)
+    target_qt_conf = prefix / "bin" / "target_qt.conf"
+    target_qt_conf.write_text(f"[Paths]\n{before}Examples=examples\n", "UTF-8")
+    updater = Updater(prefix, logging.getLogger(__name__))
+
+    updater.patch_target_qt_conf_documentation(str(tmp_path), "6.12.1")
+    first = target_qt_conf.read_text("UTF-8")
+    updater.patch_target_qt_conf_documentation(str(tmp_path), "6.12.1")
+
+    assert first == f"[Paths]\n{after}Examples=examples\n"
+    assert target_qt_conf.read_text("UTF-8") == first
+
+
+def test_make_qtconf_names_documentation_only_when_installed(tmp_path):
     prefix = tmp_path / "6.12.1" / "macos"
     (prefix / "bin").mkdir(parents=True)
     (prefix / "libexec").mkdir(parents=True)
@@ -131,7 +158,13 @@ def test_make_qtconf_writes_bin_and_libexec_with_docs_and_examples(tmp_path):
 
     updater.make_qtconf(str(tmp_path), "6.12.1", "macos", os_name="mac")
 
-    expected = "[Paths]\nPrefix=..\nExamples=../../Examples/Qt-6.12.1\nDocumentation=../../Docs/Qt-6.12.1\n"
+    assert (prefix / "bin" / "qt.conf").read_text("UTF-8") == "[Paths]\nPrefix=..\n"
+    assert (prefix / "libexec" / "qt.conf").read_text("UTF-8") == "[Paths]\nPrefix=..\n"
+
+    (tmp_path / "Docs" / "Qt-6.12.1").mkdir(parents=True)
+    updater.make_qtconf(str(tmp_path), "6.12.1", "macos", os_name="mac")
+
+    expected = "[Paths]\nPrefix=..\nDocumentation=../../Docs/Qt-6.12.1\n"
     assert (prefix / "bin" / "qt.conf").read_text("UTF-8") == expected
     assert (prefix / "libexec" / "qt.conf").read_text("UTF-8") == expected
 
@@ -336,14 +369,14 @@ def test_patch_qt_scripts_windows_drive_letter_no_double_prefix(tmp_path):
         )
 
     updater = Updater(prefix, logging.getLogger(__name__))
-    updater.patch_qt_scripts(r"C:\Qt", "6.12.1", "windows", "msvc2022_64", Version("6.12.1"))
+    updater.patch_qt_scripts(r"C:\Qt", "6.12.1", "windows", "msvc2022_64")
 
     assert (prefix / "bin" / "host-qmake.bat").read_text("UTF-8") == (
         "@echo off\nC:\\Qt\\6.12.1\\msvc2022_64\\bin\\qmake.bat\n"
     )
 
     # Re-patching with a different host folder replaces the earlier desktop folder cleanly.
-    updater.patch_qt_scripts(r"C:\Qt", "6.12.1", "windows", "msvc2022_arm64", Version("6.12.1"))
+    updater.patch_qt_scripts(r"C:\Qt", "6.12.1", "windows", "msvc2022_arm64")
     assert (prefix / "bin" / "host-qmake.bat").read_text("UTF-8") == (
         "@echo off\nC:\\Qt\\6.12.1\\msvc2022_arm64\\bin\\qmake.bat\n"
     )
@@ -371,16 +404,34 @@ def test_patch_qdevice_file_handles_arm64_host_names(tmp_path, os_name, expected
     assert qdevice.read_text("UTF-8") == f"DEFAULT_ANDROID_NDK_HOST = {expected_tag}\n"
 
 
-def test_desktop_qt6_skips_binary_qmake_patch(monkeypatch, tmp_path):
-    prefix = tmp_path / "6.12.1" / "macos"
-    (prefix / "bin").mkdir(parents=True)
+def test_update_documentation_path(tmp_path):
+    desktop = tmp_path / "6.12.1" / "macos"
+    (desktop / "bin").mkdir(parents=True)
+    (desktop / "libexec").mkdir(parents=True)
+    cross = tmp_path / "6.12.1" / "android_arm64_v8a"
+    (cross / "bin").mkdir(parents=True)
+    qt_confs = (desktop / "bin" / "qt.conf", desktop / "libexec" / "qt.conf", cross / "bin" / "qt.conf")
+    for qt_conf in qt_confs:
+        qt_conf.write_text("[Paths]\nPrefix=..\n", "UTF-8")
+    target_qt_conf = cross / "bin" / "target_qt.conf"
+    target_qt_conf.write_text("[Paths]\nPrefix=../\nDocumentation=doc\nExamples=examples\n", "UTF-8")
+    docs = tmp_path / "Docs" / "Qt-6.12.1"
 
-    def unexpected(self):
-        pytest.fail("Qt 6 desktop must not binary-patch qmake")
+    docs.mkdir(parents=True)
+    Updater.update_documentation_path(tmp_path, Version("6.12.1"))
 
-    monkeypatch.setattr(Updater, "patch_qmake", unexpected)
-    Updater.update(TargetConfig("6.12.1", "desktop", "clang_64", "mac"), tmp_path, None)
-    assert (prefix / "bin" / "qt.conf").is_file()
+    for qt_conf in qt_confs:
+        assert qt_conf.read_text("UTF-8") == "[Paths]\nPrefix=..\nDocumentation=../../Docs/Qt-6.12.1\n"
+    assert target_qt_conf.read_text("UTF-8") == (
+        "[Paths]\nPrefix=../\nDocumentation=../../Docs/Qt-6.12.1\nExamples=examples\n"
+    )
+
+    docs.rmdir()
+    Updater.update_documentation_path(tmp_path, Version("6.12.1"))
+
+    for qt_conf in qt_confs:
+        assert qt_conf.read_text("UTF-8") == "[Paths]\nPrefix=..\n"
+    assert target_qt_conf.read_text("UTF-8") == "[Paths]\nPrefix=../\nDocumentation=doc\nExamples=examples\n"
 
 
 def test_updater_resolves_relative_base_path_to_absolute(monkeypatch, tmp_path):

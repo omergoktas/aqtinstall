@@ -30,9 +30,10 @@ classifiers = [
 # allow. After changing a pin, list the whole set again for CPython with
 # `uv pip compile pyproject.toml --universal --python-version 3.12` and pin every package it names.
 # On PyPy, py7zr takes brotlicffi in place of brotli, which stays unpinned.
+# aqtinstall's own are beautifulsoup4, defusedxml, humanize, py7zr, requests, semantic-version and
+# texttable; the others are what those bring in turn.
 dependencies = [
-  # What those bring in turn
-  "backports.zstd==1.8.0; python_full_version < '3.14'",  # aqtinstall's own
+  "backports.zstd==1.8.0; python_full_version < '3.14'",
   "beautifulsoup4==4.15.0",
   "brotli==1.2.1; platform_python_implementation == 'CPython'",
   "certifi==2026.10.23",

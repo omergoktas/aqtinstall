@@ -6,10 +6,11 @@ import shutil
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Dict, List, Optional, Set, Union
+from typing import List, Optional, Set, Union
 
 import pytest
 
+import aqt.metadata
 from aqt.exceptions import (
     AqtException,
     ArchiveConnectionError,
@@ -21,6 +22,8 @@ from aqt.exceptions import (
 from aqt.helper import Settings
 from aqt.installer import Cli
 from aqt.metadata import (
+    KNOWN_EXTENSIONS,
+    OLDEST_QT,
     ArchiveId,
     MetadataFactory,
     QtRepoProperty,
@@ -32,39 +35,33 @@ from aqt.metadata import (
 )
 
 ModulesQuery = MetadataFactory.ModulesQuery
+DocQuery = MetadataFactory.DocQuery
 
 Settings.load_settings()
+
+DATA_DIR = Path(__file__).parent / "data"
 
 
 @pytest.mark.parametrize(
     "arch, version, expect",
     (
-        ("wasm_32", Version("5.13.1"), "wasm"),
-        ("mingw", Version("5.13.1"), ""),
-        ("android_fake", Version("5.13.1"), ""),
-        ("android_x86", Version("5.13.1"), ""),
+        ("wasm_singlethread", Version("6.8.0"), "wasm_singlethread"),
+        ("wasm_multithread", Version("6.12.0"), "wasm_multithread"),
+        ("mingw", Version("6.8.0"), ""),
+        ("linux_gcc_64", Version("6.12.0"), ""),
+        ("android_fake", Version("6.8.0"), ""),
+        ("android_x86", Version("6.8.0"), "x86"),
         ("android_x86", Version("6.13.1"), "x86"),
-        ("android_x86", Version("6.0.0"), "x86"),
+        ("ios", Version("6.11.0"), ""),
+        ("ios_simulator_arm64", Version("6.12.0"), "simulator_arm64"),
+        ("win64_mingw", Version("6.10.1"), ""),
+        ("win64_mingw", Version("6.11.0"), "mingw"),
+        ("win64_msvc2022_arm64_cross_compiled", Version("6.12.0"), "msvc2022_arm64_cross_compiled"),
     ),
 )
 def test_list_extension_for_arch(arch: str, version: Version, expect: str):
     ext = QtRepoProperty.extension_for_arch(arch, version)
     assert ext == expect
-
-
-@pytest.mark.parametrize(
-    "arch, expect",
-    (
-        ("wasm_32", ["wasm"]),
-        ("mingw", [""]),
-        ("android_fake", [""]),
-        ("android", [""]),
-        ("android_x86", ["", "x86"]),
-    ),
-)
-def test_list_possible_extension_for_arch(arch: str, expect: List[str]):
-    exts = QtRepoProperty.possible_extensions_for_arch(arch)
-    assert set(exts) == set(expect)
 
 
 @pytest.mark.parametrize(
@@ -118,11 +115,18 @@ def spec_regex():
     return re.compile(r"^(\d+\.\d+)")
 
 
+def supported_rows(rows: List[str]) -> List[str]:
+    """The rows of a version listing, with the versions older than the oldest supported Qt left out."""
+    kept = [" ".join(ver for ver in row.split(" ") if Version(ver) >= OLDEST_QT) for row in rows]
+    return [row for row in kept if row]
+
+
 @pytest.mark.parametrize(
     "os_name,target,in_file,expect_out_file",
     [
         ("windows", "android", "windows-android.html", "windows-android-expect.json"),
         ("windows", "desktop", "windows-desktop.html", "windows-desktop-expect.json"),
+        ("windows", "desktop", "windows-desktop-6121.html", "windows-desktop-6121-expect.json"),
         ("linux", "android", "linux-android.html", "linux-android-expect.json"),
         ("linux", "desktop", "linux-desktop.html", "linux-desktop-expect.json"),
         ("linux_arm64", "desktop", "linux_arm64-desktop.html", "linux_arm64-desktop-expect.json"),
@@ -136,20 +140,25 @@ def spec_regex():
     ],
 )
 def test_list_versions(monkeypatch, spec_regex, os_name, target, in_file, expect_out_file):
-    _html = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
+    _html = (DATA_DIR / in_file).read_text("utf-8")
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args, **kwargs: _html)
 
-    expected = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
-
-    # Test 'aqt list-qt'
-    expected_output = expected["qt"]["qt"]
+    expected = json.loads((DATA_DIR / expect_out_file).read_text("utf-8"))
     archive_id = ArchiveId("qt", os_name, target)
+
+    # Every version folder of the listing is read, whatever the version
+    parsed = MetadataFactory(archive_id).get_versions_extensions(_html, "qt")
+    all_listed = sorted({ver for ver, ext in parsed if ver is not None and ext == ""})
+    assert " ".join(str(ver) for ver in all_listed) == " ".join(expected["qt"]["qt"])
+
+    # Test 'aqt list-qt': it shows only the versions this aqt installs
+    expected_output = supported_rows(expected["qt"]["qt"])
     all_versions = MetadataFactory(archive_id).getList()
     assert f"{all_versions}" == "\n".join(expected_output)
 
     # Filter for the latest version only
     latest_ver = MetadataFactory(archive_id, is_latest_version=True).getList()
-    assert f"{latest_ver}" == expected_output[-1].split(" ")[-1]
+    assert f"{latest_ver}" == (expected_output[-1].split(" ")[-1] if expected_output else "")
 
     for row in expected_output:
         spec = SimpleSpec(spec_regex.search(row).group(1))
@@ -170,55 +179,113 @@ def test_list_versions(monkeypatch, spec_regex, os_name, target, in_file, expect
         assert f"{all_ver_for_spec}" == row
 
 
-@pytest.mark.parametrize(
-    "version,in_file,expect_out_file",
-    [
-        ("5.14.0", "windows-5140-update.xml", "windows-5140-expect.json"),
-        ("5.15.0", "windows-5150-update.xml", "windows-5150-expect.json"),
-        ("6.2.0", "windows-620-update.xml", "windows-620-expect.json"),
-    ],
-)
-def test_list_qt_modules(monkeypatch, version: str, in_file: str, expect_out_file: str):
+def test_fetch_versions_leaves_out_older_qt(monkeypatch):
+    folders = ["qt5_5152", "qt6_673", "qt6_680", "qt6_680_wasm_singlethread", "qt6_6121", "qt6_6130_src_doc_examples"]
+    html = "".join(f'<a href="{folder}/">{folder}/</a>\n' for folder in folders)
+    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args, **kwargs: html)
+
+    archive_id = ArchiveId("qt", "linux", "desktop")
+    assert MetadataFactory(archive_id).fetch_versions().flattened() == [Version("6.8.0"), Version("6.12.1")]
+    assert MetadataFactory(archive_id, spec=SimpleSpec("6.8")).fetch_versions().flattened() == [Version("6.8.0")]
+    assert not MetadataFactory(archive_id, spec=SimpleSpec("<6.8")).fetch_versions()
+    assert MetadataFactory(archive_id).fetch_latest_version() == Version("6.12.1")
+
+
+def test_fetch_versions_passes_over_folders_not_named_after_a_version(monkeypatch):
+    folders = ["qt6_7_3", "qt6_7", "qt6_dev", "qt6_x", "qt6_6121"]
+    html = "".join(f'<a href="{folder}/">{folder}/</a>\n' for folder in folders)
+    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args, **kwargs: html)
+
+    assert MetadataFactory(ArchiveId("qt", "all_os", "android")).fetch_versions().flattened() == [Version("6.12.1")]
+
+
+def windows_680_expected() -> dict:
+    return json.loads((DATA_DIR / "windows-680-desktop-expect.json").read_text("utf-8"))
+
+
+def test_list_qt_modules(monkeypatch):
     archive_id = ArchiveId("qt", "windows", "desktop")
-    _xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
-    expect = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
+    _xml = (DATA_DIR / "windows-680-desktop-update.xml").read_text("utf-8")
+    expect = windows_680_expected()
 
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: _xml)
 
+    assert MetadataFactory(archive_id).fetch_arches(Version("6.8.0")) == expect["architectures"]
     for arch in expect["architectures"]:
-        modules = MetadataFactory(archive_id).fetch_modules(Version(version), arch)
+        modules = MetadataFactory(archive_id).fetch_modules(Version("6.8.0"), arch)
         assert modules == sorted(expect["modules_by_arch"][arch])
 
 
+WIN_680_MINGW_QT_ARCHIVES = {
+    "MinGW",
+    "d3dcompiler_47",
+    "opengl32sw",
+    "qtbase",
+    "qtdeclarative",
+    "qtsvg",
+    "qttools",
+    "qttranslations",
+}
+WIN_680_MINGW_ADDON_ARCHIVES = {
+    "qt3d",
+    "qt5compat",
+    "qtactiveqt",
+    "qtcharts",
+    "qtconnectivity",
+    "qtdatavis3d",
+    "qtgraphs",
+    "qtgrpc",
+    "qthttpserver",
+    "qtimageformats",
+    "qtlanguageserver",
+    "qtlocation",
+    "qtlottie",
+    "qtmultimedia",
+    "qtnetworkauth",
+    "qtpositioning",
+    "qtquick3d",
+    "qtquick3dphysics",
+    "qtquickeffectmaker",
+    "qtquicktimeline",
+    "qtremoteobjects",
+    "qtscxml",
+    "qtsensors",
+    "qtserialbus",
+    "qtserialport",
+    "qtshadertools",
+    "qtspeech",
+    "qtvirtualkeyboard",
+    "qtwebchannel",
+    "qtwebsockets",
+    "qtwebview",
+}
+WIN_680_DEBUG_INFO_ARCHIVES = {"qtbase", "qtdeclarative", "qtsvg", "qttools"}
+
+
 @pytest.mark.parametrize(
-    "version, arch, modules_to_query, modules_failed_query",
+    "version, arch, modules_to_query, modules_failed_query, expected",
     (
-        ("5.14.0", "win32_mingw73", [], []),
-        ("5.14.0", "win32_mingw73", ["qtcharts"], []),
-        ("5.14.0", "win32_mingw73", ["all"], []),
-        ("5.14.0", "win32_mingw73", ["debug_info"], ["debug_info"]),
-        ("5.14.0", "win64_msvc2017_64", [], []),
-        ("5.14.0", "win64_msvc2017_64", ["debug_info"], []),
+        ("6.8.0", "win64_mingw", [], [], WIN_680_MINGW_QT_ARCHIVES),
+        ("6.8.0", "win64_mingw", ["qtcharts"], [], {"qtcharts"}),
+        ("6.8.0", "win64_mingw", ["qtcharts", "qtwebview"], [], {"qtcharts", "qtwebview"}),
+        ("6.8.0", "win64_mingw", ["all"], [], WIN_680_MINGW_ADDON_ARCHIVES | WIN_680_DEBUG_INFO_ARCHIVES),
+        ("6.8.0", "win64_mingw", ["qtwebengine"], ["qtwebengine"], set()),
+        ("6.8.0", "win64_mingw", ["qtcharts", "qtnotamodule"], ["qtnotamodule"], set()),
+        ("6.8.0", "win64_msvc2022_64", ["debug_info"], [], WIN_680_DEBUG_INFO_ARCHIVES),
     ),
 )
 def test_list_archives(
-    monkeypatch, capsys, version: str, arch: str, modules_to_query: List[str], modules_failed_query: List[str]
+    monkeypatch,
+    capsys,
+    version: str,
+    arch: str,
+    modules_to_query: List[str],
+    modules_failed_query: List[str],
+    expected: Set[str],
 ):
     archive_id = ArchiveId("qt", "windows", "desktop")
-    in_file = f"{archive_id.host}-{version.replace('.', '')}-update.xml"
-    expect_out_file = f"{archive_id.host}-{version.replace('.', '')}-expect.json"
-    _xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
+    _xml = (DATA_DIR / "windows-680-desktop-update.xml").read_text("utf-8")
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: _xml)
-    expect = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
-
-    if not modules_to_query:
-        expected_qt_archives = expect["qt_base_pkgs_by_arch"][arch]["DownloadableArchives"]
-        expected = set([arc.split("-")[0] for arc in expected_qt_archives])
-    else:
-        expected_mod_metadata = expect["modules_metadata_by_arch"][arch]
-        if "all" not in modules_to_query:
-            expected_mod_metadata = [mod for mod in expected_mod_metadata if mod["Name"].split(".")[-2] in modules_to_query]
-        expected = set([arc.split("-")[0] for mod in expected_mod_metadata for arc in mod["DownloadableArchives"]])
 
     archives_query = [version, arch, *modules_to_query]
     cli_args = ["list-qt", "windows", "desktop", "--archives", *archives_query]
@@ -261,7 +328,7 @@ def test_list_archives_insufficient_args(capsys):
 )
 def test_list_archives_bad_xml(monkeypatch, xml_content: str):
     archive_id = ArchiveId("qt", "windows", "desktop")
-    archives_query = ["5.15.2", "win32_mingw81", "qtcharts"]
+    archives_query = ["6.8.0", "win64_mingw", "qtcharts"]
 
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: xml_content)
     with pytest.raises(ArchiveListError) as e:
@@ -270,72 +337,34 @@ def test_list_archives_bad_xml(monkeypatch, xml_content: str):
 
 
 @pytest.mark.parametrize(
-    "host, target, version, arch",
-    [
-        ["windows", "desktop", "5.14.0", arch]
-        for arch in ["win32_mingw73", "win32_msvc2017", "win64_mingw73", "win64_msvc2015_64", "win64_msvc2017_64"]
-    ],
+    "arch", ["win64_llvm_mingw", "win64_mingw", "win64_msvc2022_64", "win64_msvc2022_arm64_cross_compiled"]
 )
-def test_long_qt_modules(monkeypatch, host: str, target: str, version: str, arch: str):
-    archive_id = ArchiveId("qt", host, target)
-    in_file = f"{host}-{version.replace('.', '')}-update.xml"
-    expect_out_file = f"{host}-{version.replace('.', '')}-expect.json"
-    _xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
-    expect = json.loads((Path(__file__).parent / "data" / expect_out_file).read_text("utf-8"))
+def test_long_qt_modules(monkeypatch, arch: str):
+    archive_id = ArchiveId("qt", "windows", "desktop")
+    _xml = (DATA_DIR / "windows-680-desktop-update.xml").read_text("utf-8")
+    expect = windows_680_expected()
 
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: _xml)
 
-    table = MetadataFactory(archive_id, modules_query=ModulesQuery(version, arch), is_long_listing=True).getList()
-    assert table._rows(table.long_heading_keys) == expect["modules_long_by_arch"][arch]
-
-
-def expected_windows_desktop_plus_wasm_5140(is_wasm_threaded: bool) -> Dict:
-    if is_wasm_threaded:
-        input_filenames = (
-            "windows-5140-expect.json",
-            "windows-650-wasm-single-expect.json",
-            "windows-650-wasm-multi-expect.json",
-        )
-    else:
-        input_filenames = "windows-5140-expect.json", "windows-5140-wasm-expect.json"
-
-    to_join = [json.loads((Path(__file__).parent / "data" / f).read_text("utf-8")) for f in input_filenames]
-
-    result = {"architectures": [], "modules_by_arch": {}}
-
-    # Gather architectures from all sources
-    for source in to_join:
-        result["architectures"].extend(source["architectures"])
-        if "modules_by_arch" in source:
-            result["modules_by_arch"].update(source["modules_by_arch"])
-
-    # Remove duplicates while preserving order
-    seen = set()
-    result["architectures"] = [x for x in result["architectures"] if not (x in seen or seen.add(x))]
-
-    return result
+    table = MetadataFactory(archive_id, modules_query=ModulesQuery("6.8.0", arch), is_long_listing=True).getList()
+    rows = table._rows(table.long_heading_keys)
+    # The long listing shows the modules whose name is one word, each with every column filled in
+    assert [row[0] for row in rows] == [mod for mod in expect["modules_by_arch"][arch] if "." not in mod]
+    assert all(all(cell for cell in row) for row in rows)
 
 
 @pytest.mark.parametrize(
     "host, target, version, arch, expect_arches",
     [
-        ("all_os", "wasm", "6.7.3", "", {"wasm_singlethread", "wasm_multithread"}),
         ("all_os", "wasm", "6.8.0", "", {"wasm_singlethread", "wasm_multithread"}),
     ],
 )
 def test_list_wasm_arches(monkeypatch, capsys, host: str, target: str, version: str, arch: str, expect_arches: Set[str]):
     def _mock_fetch_http(_, rest_of_url: str, *args, **kwargs) -> str:
-
         if rest_of_url.endswith("wasm_singlethread/Updates.xml"):
-            if version >= "6.8.0":
-                return (Path(__file__).parent / "data" / "all_os-680-wasm-single-update.xml").read_text("utf-8")
-            else:
-                return (Path(__file__).parent / "data" / "all_os-673-wasm-single-update.xml").read_text("utf-8")
+            return (DATA_DIR / "all_os-680-wasm-single-update.xml").read_text("utf-8")
         elif rest_of_url.endswith("wasm_multithread/Updates.xml"):
-            if version >= "6.8.0":
-                return (Path(__file__).parent / "data" / "all_os-680-wasm-multi-update.xml").read_text("utf-8")
-            else:
-                return (Path(__file__).parent / "data" / "all_os-673-wasm-multi-update.xml").read_text("utf-8")
+            return (DATA_DIR / "all_os-680-wasm-multi-update.xml").read_text("utf-8")
         return ""  # Return empty HTML since we don't need it
 
     monkeypatch.setattr("aqt.metadata.getUrl", _mock_fetch_http)
@@ -349,56 +378,44 @@ def test_list_wasm_arches(monkeypatch, capsys, host: str, target: str, version: 
 
 
 @pytest.mark.parametrize(
-    "args, is_wasm_threaded, expect",
+    "args, expect",
     (
-        ("--modules latest win64_msvc2017_64", False, ["modules_by_arch", "win64_msvc2017_64"]),
-        ("--spec 5.14 --modules latest win64_msvc2017_64", False, ["modules_by_arch", "win64_msvc2017_64"]),
-        ("--modules 5.14.0 win32_mingw73", False, ["modules_by_arch", "win32_mingw73"]),
-        ("--modules 5.14.0 win32_msvc2017", False, ["modules_by_arch", "win32_msvc2017"]),
-        ("--modules 5.14.0 win64_mingw73", False, ["modules_by_arch", "win64_mingw73"]),
-        ("--modules 5.14.0 win64_msvc2015_64", False, ["modules_by_arch", "win64_msvc2015_64"]),
-        ("--modules 5.14.0 win64_msvc2017_64", False, ["modules_by_arch", "win64_msvc2017_64"]),
-        ("--modules 6.5.0 wasm_singlethread", True, ["modules_by_arch", "wasm_singlethread"]),
-        ("--modules 6.5.0 wasm_multithread", True, ["modules_by_arch", "wasm_multithread"]),
-        ("--spec 5.14 --arch latest", False, ["architectures"]),
-        ("--arch 5.14.0", False, ["architectures"]),
+        ("--modules latest win64_mingw", ["modules_by_arch", "win64_mingw"]),
+        ("--spec 6.8 --modules latest win64_msvc2022_64", ["modules_by_arch", "win64_msvc2022_64"]),
+        ("--modules 6.8.0 win64_llvm_mingw", ["modules_by_arch", "win64_llvm_mingw"]),
+        ("--modules 6.8.0 win64_mingw", ["modules_by_arch", "win64_mingw"]),
+        ("--modules 6.8.0 win64_msvc2022_64", ["modules_by_arch", "win64_msvc2022_64"]),
+        (
+            "--modules 6.8.0 win64_msvc2022_arm64_cross_compiled",
+            ["modules_by_arch", "win64_msvc2022_arm64_cross_compiled"],
+        ),
+        ("--spec 6.8 --arch latest", ["architectures"]),
+        ("--arch latest", ["architectures"]),
+        ("--arch 6.8.0", ["architectures"]),
     ),
 )
 def test_list_qt_cli(
     monkeypatch,
     capsys,
     args: str,
-    is_wasm_threaded: bool,
-    expect: Union[Set[str], List[str]],
+    expect: List[str],
 ):
-    version_string_to_replace = "qt5.5140"
-    if isinstance(expect, list):
-        # In this case, 'expect' is a list of keys to follow to the expected values.
-        expected_dict = expected_windows_desktop_plus_wasm_5140(is_wasm_threaded)
-        for key in expect:  # Follow the chain of keys to the list of values.
-            expected_dict = expected_dict[key]
-        assert isinstance(expected_dict, list)
-        expect_set = set(expected_dict)
-    else:
-        expect_set = expect
-    assert isinstance(expect_set, set)
+    version_string_to_replace = "qt6.680"
+    # 'expect' is a list of keys to follow to the expected values.
+    expected_dict = windows_680_expected()
+    for key in expect:  # Follow the chain of keys to the list of values.
+        expected_dict = expected_dict[key]
+    assert isinstance(expected_dict, list)
+    expect_set = set(expected_dict)
 
     def _mock_fetch_http(_, rest_of_url, *args, **kwargs: str) -> str:
-        htmltext = (Path(__file__).parent / "data" / "windows-desktop.html").read_text("utf-8")
+        if "/extensions/" in rest_of_url:
+            raise ArchiveDownloadError(f"No extension at {rest_of_url}")
+        htmltext = (DATA_DIR / "windows-desktop-6121.html").read_text("utf-8")
         if not rest_of_url.endswith("Updates.xml"):
             return htmltext
 
-        def get_xml_filename() -> str:
-            if rest_of_url.endswith("_wasm/Updates.xml"):
-                return "windows-5140-wasm-update.xml"
-            elif rest_of_url.endswith("_wasm_singlethread/Updates.xml"):
-                return "windows-650-wasm-single-update.xml"
-            elif rest_of_url.endswith("_wasm_multithread/Updates.xml"):
-                return "windows-650-wasm-multi-update.xml"
-            else:
-                return "windows-5140-update.xml"
-
-        xmltext = (Path(__file__).parent / "data" / get_xml_filename()).read_text("utf-8")
+        xmltext = (DATA_DIR / "windows-680-desktop-update.xml").read_text("utf-8")
         # If we are serving an Updates.xml, `aqt list` will look for a Qt version number.
         # We will replace the version numbers in the file with the requested version.
         match = re.search(r"qt(\d)_(\d+)", rest_of_url)
@@ -410,105 +427,66 @@ def test_list_qt_cli(
     monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
 
     cli = Cli()
-    cli.run(["list-qt", "windows", "desktop", *args.split()])
+    assert 0 == cli.run(["list-qt", "windows", "desktop", *args.split()])
     out, err = capsys.readouterr()
     output_set = set(out.strip().split())
     assert output_set == expect_set
 
 
-def test_list_missing_wasm_updates_for_windows(monkeypatch, capsys):
-    """Require that MetadataFactory is resilient to missing wasm updates.xml files"""
-    data_dir = Path(__file__).parent / "data"
-    expect = set(json.loads((data_dir / "windows-620-expect.json").read_text("utf-8"))["architectures"])
-
-    def _mock_fetch_http(_, rest_of_url, *args, **kwargs: str) -> str:
-        htmltext = (Path(__file__).parent / "data" / "windows-desktop.html").read_text("utf-8")
-        if rest_of_url.endswith("windows_x86/desktop/"):
-            return htmltext
-        elif rest_of_url.endswith("windows_x86/desktop/qt6_620/Updates.xml"):
-            return (data_dir / "windows-620-update.xml").read_text("utf-8")
-        else:
-            raise ArchiveDownloadError(f"No such file at {rest_of_url}")
-
-    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
-
-    cli = Cli()
-    rv = cli.run("list-qt windows desktop --arch 6.2.0".split())
-    assert rv == 0
-    out, err = capsys.readouterr()
-    assert set(out.strip().split()) == expect
-
-
-@pytest.mark.parametrize(
-    "qt_ver_str, expect_set", (("6.2.0", {"android_x86", "android_x86_64", "android_armv7", "android_arm64_v8a"}),)
-)
-def test_list_android_arches(monkeypatch, capsys, qt_ver_str: str, expect_set: Set[str]):
-    host, target = "windows", "android"
+def mock_android_updates(monkeypatch, missing_extensions: Set[str] = set()):
+    """Serves an Updates.xml for each Android extension folder of a Qt version, except the missing ones."""
 
     def _mock_fetch_http(_, rest_of_url, *args, **kwargs: str) -> str:
         assert rest_of_url.endswith("Updates.xml"), f"Fetched unexpected file at {rest_of_url}"
+        match = re.search(r"/all_os/android/qt6_(?P<ver>\d+)/qt6_(?P=ver)_(?P<arch>\w+)/Updates\.xml$", rest_of_url)
+        assert match, f"Fetched unexpected file at {rest_of_url}"
+        if match.group("arch") in missing_extensions:
+            raise ArchiveDownloadError(f"No such file at {rest_of_url}")
 
-        xmltext = (Path(__file__).parent / "data" / "windows-620-android-armv7-update.xml").read_text("utf-8")
-        # If we are serving an Updates.xml, `aqt list` will look for a Qt version number.
-        # We will replace the version numbers in the file with the requested version.
-        match = re.search(r"qt\d_\d+_(?P<arch>\w+)/Updates\.xml$", rest_of_url)
-        assert match
-        return xmltext.replace("armv7", match.group("arch"))
+        xmltext = (DATA_DIR / "windows-620-android-armv7-update.xml").read_text("utf-8")
+        # Put the requested version and architecture into the file.
+        return xmltext.replace("qt6.620", f"qt6.{match.group('ver')}").replace("armv7", match.group("arch"))
 
     monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
 
+
+@pytest.mark.parametrize("qt_ver_str", ("6.8.0", "6.12.0"))
+def test_list_android_arches(monkeypatch, capsys, qt_ver_str: str):
+    expect = ["android_arm64_v8a", "android_armv7", "android_x86", "android_x86_64"]
+    mock_android_updates(monkeypatch)
+
     # Unit test:
-    archive_id = ArchiveId("qt", host, target)
+    archive_id = ArchiveId("qt", "all_os", "android")
     actual_arches = MetadataFactory(archive_id).fetch_arches(Version(qt_ver_str))
-    assert set(actual_arches) == expect_set
+    assert actual_arches == expect
 
     # Integration test:
     cli = Cli()
-    cli.run(["list-qt", host, target, "--arch", qt_ver_str])
+    assert 0 == cli.run(["list-qt", "all_os", "android", "--arch", qt_ver_str])
     out, err = capsys.readouterr()
-    output_set = set(out.strip().split())
-    assert output_set == expect_set
+    assert out.strip().split() == expect
 
 
-@pytest.mark.parametrize(
-    "host, has_wasm",
-    (("linux", True), ("windows", False), ("mac", False)),
-)
-def test_list_desktop_arches_qt5130(monkeypatch, capsys, host: str, has_wasm: bool):
-    """Tests the edge case of desktop Qt 5.13.0, in which "wasm_32" is a valid arch for Linux but not win/mac."""
-
-    # Generate some mock Updates.xml files. The host mismatch is not important; we just want to check for arch==wasm
-    updates_xmltext, wasm_updates_xmltext = [
-        (Path(__file__).parent / "data" / filename).read_text("utf-8").replace("qt5.5140", "qt5.5130")
-        for filename in ("windows-5140-update.xml", "windows-5140-wasm-update.xml")
-    ]
-
-    def _mock_fetch_http(_, rest_of_url, *args, **kwargs: str) -> str:
-        if rest_of_url == "online/qtsdkrepository/linux_x64/desktop/qt5_5130_wasm/Updates.xml":
-            return wasm_updates_xmltext
-        elif rest_of_url.endswith("/desktop/qt5_5130/Updates.xml"):
-            return updates_xmltext
-        else:
-            assert False, f"Fetched an unexpected file at '{rest_of_url}'"
-
-    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
+def test_list_missing_extension_updates(monkeypatch, capsys):
+    """Require that MetadataFactory is resilient to a missing Updates.xml of one extension"""
+    mock_android_updates(monkeypatch, missing_extensions={"x86"})
 
     cli = Cli()
-    cli.run(["list-qt", host, "desktop", "--arch", "5.13.0"])
+    rv = cli.run("list-qt all_os android --arch 6.8.0".split())
+    assert rv == 0
     out, err = capsys.readouterr()
-    output_set = set(out.strip().split())
-    if has_wasm:
-        assert "wasm_32" in output_set
-    else:
-        assert "wasm_32" not in output_set
+    assert out.strip().split() == ["android_arm64_v8a", "android_armv7", "android_x86_64"]
 
 
 @pytest.mark.parametrize(
     "cmd, host, expect",
     (
         ("list-qt", "windows", {"desktop", "android"}),
+        ("list-qt", "windows_arm64", {"desktop"}),
         ("list-qt", "linux", {"desktop", "android"}),
+        ("list-qt", "linux_arm64", {"desktop"}),
         ("list-qt", "mac", {"desktop", "android", "ios"}),
+        ("list-qt", "all_os", {"wasm", "android"}),
     ),
 )
 def test_list_targets(capsys, cmd: str, host: str, expect: Set[str]):
@@ -556,6 +534,7 @@ def test_invalid_spec(capsys, cmd: str, spec: str):
 
 
 mac_qt = ArchiveId("qt", "mac", "desktop")
+doc_qt = ArchiveId("qt", "all_os", ArchiveId.DOC_TARGET)
 wrong_qt_version_msg = "Please use 'aqt list-qt mac desktop' to show versions of Qt available."
 wrong_arch_msg = "Please use 'aqt list-qt mac desktop --arch <QT_VERSION>' to list valid architectures."
 
@@ -595,6 +574,10 @@ wrong_arch_msg = "Please use 'aqt list-qt mac desktop --arch <QT_VERSION>' to li
             MetadataFactory(mac_qt, spec=SimpleSpec("<5.9")),
             ["Please use 'aqt list-qt mac desktop' to check that versions of qt exist within the spec '<5.9'."],
         ),
+        (
+            MetadataFactory(doc_qt, doc_query=DocQuery(Version("6.8.1"), False)),
+            ["Please use 'aqt list-qt <host> desktop' to show versions of Qt available."],
+        ),
     ),
 )
 def test_suggested_follow_up(meta: MetadataFactory, expected_message: str):
@@ -603,13 +586,13 @@ def test_suggested_follow_up(meta: MetadataFactory, expected_message: str):
 
 def test_format_suggested_follow_up():
     suggestions = [
-        "Please use 'aqt list-tool mac desktop --modules <QT_VERSION>' to list valid modules.",
-        "Please use 'aqt list-tool mac desktop' to check what tools are available.",
+        "Please use 'aqt list-qt mac desktop --arch <QT_VERSION>' to show architectures available.",
+        "Please use 'aqt list-qt mac desktop' to show versions of Qt available.",
     ]
     expected = (
         "==============================Suggested follow-up:==============================\n"
-        "* Please use 'aqt list-tool mac desktop --modules <QT_VERSION>' to list valid modules.\n"
-        "* Please use 'aqt list-tool mac desktop' to check what tools are available."
+        "* Please use 'aqt list-qt mac desktop --arch <QT_VERSION>' to show architectures available.\n"
+        "* Please use 'aqt list-qt mac desktop' to show versions of Qt available."
     )
     ex = AqtException("msg", suggested_action=suggestions)
     assert ex._format_suggested_follow_up() == expected
@@ -645,7 +628,22 @@ def test_list_describe_filters(meta: MetadataFactory, expect: str):
 @pytest.mark.parametrize(
     "archive_id, spec, version_str, arch, expect",
     (
-        (mac_qt, None, "5.12.42", None, Version("5.12.42")),
+        (mac_qt, None, "6.12.42", None, Version("6.12.42")),
+        (mac_qt, None, "6.8.0", None, Version("6.8.0")),
+        (
+            mac_qt,
+            None,
+            "6.7.3",
+            None,
+            CliInputError("This aqt installs Qt 6.8.0 and newer; Qt 6.7.3 is older than that."),
+        ),
+        (
+            mac_qt,
+            None,
+            "5.12.42",
+            None,
+            CliInputError("This aqt installs Qt 6.8.0 and newer; Qt 5.12.42 is older than that."),
+        ),
         (
             mac_qt,
             None,
@@ -653,19 +651,27 @@ def test_list_describe_filters(meta: MetadataFactory, expect: str):
             None,
             CliInputError("Invalid version string: 'not a version'"),
         ),
-        (mac_qt, SimpleSpec("5"), "latest", None, Version("5.15.2")),
+        (mac_qt, None, "latest", None, Version("6.12.1")),
+        (mac_qt, SimpleSpec("6.8"), "latest", None, Version("6.8.3")),
+        (mac_qt, SimpleSpec("<6.11"), "latest", "clang_64", Version("6.10.2")),
         (
             mac_qt,
-            SimpleSpec("5.0"),
+            SimpleSpec("5"),
             "latest",
             None,
-            CliInputError("There is no latest version of Qt with the criteria 'qt/mac/desktop with spec 5.0'"),
+            CliInputError("There is no latest version of Qt with the criteria 'qt/mac/desktop with spec 5'"),
         ),
-        (mac_qt, SimpleSpec("<6.2.0"), "latest", "wasm_32", Version("5.15.2")),
+        (
+            mac_qt,
+            SimpleSpec("6.7"),
+            "latest",
+            None,
+            CliInputError("There is no latest version of Qt with the criteria 'qt/mac/desktop with spec 6.7'"),
+        ),
     ),
 )
 def test_list_to_version(monkeypatch, archive_id, spec, version_str, arch: Optional[str], expect):
-    _html = (Path(__file__).parent / "data" / "mac-desktop.html").read_text("utf-8")
+    _html = (DATA_DIR / "windows-desktop-6121.html").read_text("utf-8")
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args, **kwargs: _html)
 
     if isinstance(expect, Exception):
@@ -677,47 +683,113 @@ def test_list_to_version(monkeypatch, archive_id, spec, version_str, arch: Optio
         assert MetadataFactory(archive_id, spec=spec)._to_version(version_str, arch) == expect
 
 
-LONG_MODULES_WIN_5140_120 = (
-    "   Module Name                        Display Name                     Release Date   Download Size   Installed Size\n"
-    "====================================================================================================================\n"
-    "qtcharts            Qt Charts for MinGW 7.3.0 32-bit                   2019-12-11     772.7K          7.8M          \n"
-    "qtdatavis3d         Qt Data Visualization for MinGW 7.3.0 32-bit       2019-12-11     620.2K          5.0M          \n"
-    "qtlottie            Qt Lottie Animation for MinGW 7.3.0 32-bit         2019-12-11     153.5K          968.4K        \n"
-    "qtnetworkauth       Qt Network Authorization for MinGW 7.3.0 32-bit    2019-12-11     98.7K           638.6K        \n"
-    "qtpurchasing        Qt Purchasing for MinGW 7.3.0 32-bit               2019-12-11     50.9K           306.8K        \n"
-    "qtquick3d           Qt Quick 3D for MinGW 7.3.0 32-bit                 2019-12-11     9.8M            21.2M         \n"
-    "qtquicktimeline     Qt Quick Timeline for MinGW 7.3.0 32-bit           2019-12-11     35.3K           154.1K        \n"
-    "qtscript            Qt Script for MinGW 7.3.0 32-bit                   2019-12-11     1.0M            5.5M          \n"
-    "qtvirtualkeyboard   Qt Virtual Keyboard for MinGW 7.3.0 32-bit         2019-12-11     2.1M            6.8M          \n"
-    "qtwebglplugin       Qt WebGL Streaming Plugin for MinGW 7.3.0 32-bit   2019-12-11     201.7K          1.0M          \n"
+def test_list_old_qt_cli(monkeypatch, capsys):
+    def _mock(*args, **kwargs):
+        assert False, "Fetched metadata for a Qt that aqt does not install"
+
+    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock)
+
+    cli = Cli()
+    assert 1 == cli.run("list-qt windows desktop --modules 6.7.3 win64_mingw".split())
+    out, err = capsys.readouterr()
+    assert "This aqt installs Qt 6.8.0 and newer; Qt 6.7.3 is older than that." in err
+
+
+LONG_MODULES_WIN_680_110 = (
+    "   Module Name                     Display Name                  Release Date   Download Size   Installed Size\n"
+    "==============================================================================================================\n"
+    "debug_info           Desktop MinGW 13.1.0 64-bit debug           2024-10-03     883.9M          5.6G          \n"
+    "                     information files                                                                        \n"
+    "qt3d                 Qt 3D for MinGW 13.1.0 64-bit               2024-10-03     3.2M            24.2M         \n"
+    "qt5compat            Qt 5 Compatibility Module for MinGW         2024-10-03     706.7K          2.6M          \n"
+    "                     13.1.0 64-bit                                                                            \n"
+    "qtactiveqt           Active Qt for MinGW 13.1.0 64-bit           2024-10-03     6.2M            34.1M         \n"
+    "qtcharts             Qt Charts for MinGW 13.1.0 64-bit           2024-10-03     774.2K          8.2M          \n"
+    "qtconnectivity       Qt Connectivity for MinGW 13.1.0 64-bit     2024-10-03     219.3K          1.5M          \n"
+    "qtdatavis3d          Qt Data Visualization for MinGW 13.1.0      2024-10-03     598.7K          4.7M          \n"
+    "                     64-bit                                                                                   \n"
+    "qtgraphs             Qt Graphs for MinGW 13.1.0 64-bit           2024-10-03     757.3K          6.2M          \n"
+    "qtgrpc               Qt Protobuf and Qt GRPC for MinGW 13.1.0    2024-10-03     4.0M            34.4M         \n"
+    "                     64-bit                                                                                   \n"
+    "qthttpserver         Qt HTTP Server for MinGW 13.1.0 64-bit      2024-10-03     91.3K           470.2K        \n"
+    "qtimageformats       Qt Image Formats for MinGW 13.1.0 64-bit    2024-10-03     398.3K          1.3M          \n"
+    "qtlanguageserver     Qt language Server for MinGW 13.1.0         2024-10-03     7.6M            55.6M         \n"
+    "                     64-bit                                                                                   \n"
+    "qtlocation           Qt Location for MinGW 13.1.0 64-bit         2024-10-03     663.2K          5.4M          \n"
+    "qtlottie             Qt Lottie Animation for MinGW 13.1.0        2024-10-03     144.0K          820.2K        \n"
+    "                     64-bit                                                                                   \n"
+    "qtmultimedia         Qt Multimedia for MinGW 13.1.0 64-bit       2024-10-03     16.8M           101.1M        \n"
+    "qtnetworkauth        Qt Network Authorization for MinGW 13.1.0   2024-10-03     99.6K           618.4K        \n"
+    "                     64-bit                                                                                   \n"
+    "qtpositioning        Qt Positioning for MinGW 13.1.0 64-bit      2024-10-03     385.9K          2.6M          \n"
+    "qtquick3d            Qt Quick 3D for MinGW 13.1.0 64-bit         2024-10-03     17.4M           100.3M        \n"
+    "qtquick3dphysics     Qt Quick 3D Physics for MinGW 13.1.0        2024-10-03     35.0M           198.0M        \n"
+    "                     64-bit                                                                                   \n"
+    "qtquickeffectmaker   Qt Quick Effect Maker for MinGW 13.1.0      2024-10-03     3.8M            4.9M          \n"
+    "                     64-bit                                                                                   \n"
+    "qtquicktimeline      Qt Quick Timeline for MinGW 13.1.0 64-bit   2024-10-03     85.5K           615.2K        \n"
+    "qtremoteobjects      Qt Remote Objects for MinGW 13.1.0 64-bit   2024-10-03     449.7K          2.1M          \n"
+    "qtscxml              Qt State Machine for MinGW 13.1.0 64-bit    2024-10-03     485.0K          3.2M          \n"
+    "qtsensors            Qt Sensors for MinGW 13.1.0 64-bit          2024-10-03     181.8K          2.1M          \n"
+    "qtserialbus          Qt SerialBus for MinGW 13.1.0 64-bit        2024-10-03     279.9K          1.6M          \n"
+    "qtserialport         Qt SerialPort for MinGW 13.1.0 64-bit       2024-10-03     65.1K           299.3K        \n"
+    "qtshadertools        Qt Shader Tools for MinGW 13.1.0 64-bit     2024-10-03     1.5M            5.2M          \n"
+    "qtspeech             Qt Speech for MinGW 13.1.0 64-bit           2024-10-03     115.5K          620.8K        \n"
+    "qtvirtualkeyboard    Qt Virtual Keyboard for MinGW 13.1.0        2024-10-03     2.2M            6.6M          \n"
+    "                     64-bit                                                                                   \n"
+    "qtwebchannel         Qt WebChannel for MinGW 13.1.0 64-bit       2024-10-03     132.1K          641.7K        \n"
+    "qtwebsockets         Qt WebSockets for MinGW 13.1.0 64-bit       2024-10-03     107.1K          591.9K        \n"
+    "qtwebview            Qt WebView for MinGW 13.1.0 64-bit          2024-10-03     76.3K           629.6K        \n"
 )
-LONG_MODULES_WIN_5140_80 = (
-    "   Module Name                        Display Name                  \n"
-    "====================================================================\n"
-    "qtcharts            Qt Charts for MinGW 7.3.0 32-bit                \n"
-    "qtdatavis3d         Qt Data Visualization for MinGW 7.3.0 32-bit    \n"
-    "qtlottie            Qt Lottie Animation for MinGW 7.3.0 32-bit      \n"
-    "qtnetworkauth       Qt Network Authorization for MinGW 7.3.0 32-bit \n"
-    "qtpurchasing        Qt Purchasing for MinGW 7.3.0 32-bit            \n"
-    "qtquick3d           Qt Quick 3D for MinGW 7.3.0 32-bit              \n"
-    "qtquicktimeline     Qt Quick Timeline for MinGW 7.3.0 32-bit        \n"
-    "qtscript            Qt Script for MinGW 7.3.0 32-bit                \n"
-    "qtvirtualkeyboard   Qt Virtual Keyboard for MinGW 7.3.0 32-bit      \n"
-    "qtwebglplugin       Qt WebGL Streaming Plugin for MinGW 7.3.0 32-bit\n"
+LONG_MODULES_WIN_680_80 = (
+    "   Module Name                          Display Name                    \n"
+    "========================================================================\n"
+    "debug_info           Desktop MinGW 13.1.0 64-bit debug information files\n"
+    "qt3d                 Qt 3D for MinGW 13.1.0 64-bit                      \n"
+    "qt5compat            Qt 5 Compatibility Module for MinGW 13.1.0 64-bit  \n"
+    "qtactiveqt           Active Qt for MinGW 13.1.0 64-bit                  \n"
+    "qtcharts             Qt Charts for MinGW 13.1.0 64-bit                  \n"
+    "qtconnectivity       Qt Connectivity for MinGW 13.1.0 64-bit            \n"
+    "qtdatavis3d          Qt Data Visualization for MinGW 13.1.0 64-bit      \n"
+    "qtgraphs             Qt Graphs for MinGW 13.1.0 64-bit                  \n"
+    "qtgrpc               Qt Protobuf and Qt GRPC for MinGW 13.1.0 64-bit    \n"
+    "qthttpserver         Qt HTTP Server for MinGW 13.1.0 64-bit             \n"
+    "qtimageformats       Qt Image Formats for MinGW 13.1.0 64-bit           \n"
+    "qtlanguageserver     Qt language Server for MinGW 13.1.0 64-bit         \n"
+    "qtlocation           Qt Location for MinGW 13.1.0 64-bit                \n"
+    "qtlottie             Qt Lottie Animation for MinGW 13.1.0 64-bit        \n"
+    "qtmultimedia         Qt Multimedia for MinGW 13.1.0 64-bit              \n"
+    "qtnetworkauth        Qt Network Authorization for MinGW 13.1.0 64-bit   \n"
+    "qtpositioning        Qt Positioning for MinGW 13.1.0 64-bit             \n"
+    "qtquick3d            Qt Quick 3D for MinGW 13.1.0 64-bit                \n"
+    "qtquick3dphysics     Qt Quick 3D Physics for MinGW 13.1.0 64-bit        \n"
+    "qtquickeffectmaker   Qt Quick Effect Maker for MinGW 13.1.0 64-bit      \n"
+    "qtquicktimeline      Qt Quick Timeline for MinGW 13.1.0 64-bit          \n"
+    "qtremoteobjects      Qt Remote Objects for MinGW 13.1.0 64-bit          \n"
+    "qtscxml              Qt State Machine for MinGW 13.1.0 64-bit           \n"
+    "qtsensors            Qt Sensors for MinGW 13.1.0 64-bit                 \n"
+    "qtserialbus          Qt SerialBus for MinGW 13.1.0 64-bit               \n"
+    "qtserialport         Qt SerialPort for MinGW 13.1.0 64-bit              \n"
+    "qtshadertools        Qt Shader Tools for MinGW 13.1.0 64-bit            \n"
+    "qtspeech             Qt Speech for MinGW 13.1.0 64-bit                  \n"
+    "qtvirtualkeyboard    Qt Virtual Keyboard for MinGW 13.1.0 64-bit        \n"
+    "qtwebchannel         Qt WebChannel for MinGW 13.1.0 64-bit              \n"
+    "qtwebsockets         Qt WebSockets for MinGW 13.1.0 64-bit              \n"
+    "qtwebview            Qt WebView for MinGW 13.1.0 64-bit                 \n"
 )
 
 
 @pytest.mark.parametrize(
     "columns, use_cli, expect",
     (
-        (120, False, LONG_MODULES_WIN_5140_120),
-        (80, False, LONG_MODULES_WIN_5140_80),
-        (120, True, LONG_MODULES_WIN_5140_120),
-        (80, True, LONG_MODULES_WIN_5140_80),
+        (110, False, LONG_MODULES_WIN_680_110),
+        (80, False, LONG_MODULES_WIN_680_80),
+        (110, True, LONG_MODULES_WIN_680_110),
+        (80, True, LONG_MODULES_WIN_680_80),
     ),
 )
 def test_show_list_long_qt_modules(capsys, monkeypatch, columns: int, use_cli: bool, expect: str):
-    update_xml = (Path(__file__).parent / "data" / "windows-5140-update.xml").read_text("utf-8")
+    update_xml = (DATA_DIR / "windows-680-desktop-update.xml").read_text("utf-8")
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: update_xml)
 
     cli = Cli()
@@ -726,12 +798,12 @@ def test_show_list_long_qt_modules(capsys, monkeypatch, columns: int, use_cli: b
     monkeypatch.setattr(shutil, "get_terminal_size", lambda fallback: os.terminal_size((columns, 24)))
 
     if use_cli:
-        return_code = cli.run("list-qt windows desktop --long-modules 5.14.0 win32_mingw73".split())
+        return_code = cli.run("list-qt windows desktop --long-modules 6.8.0 win64_mingw".split())
         assert return_code == 0
     else:
         meta = MetadataFactory(
             ArchiveId("qt", "windows", "desktop"),
-            modules_query=ModulesQuery("5.14.0", "win32_mingw73"),
+            modules_query=ModulesQuery("6.8.0", "win64_mingw"),
             is_long_listing=True,
         )
         show_list(meta)
@@ -742,11 +814,11 @@ def test_show_list_long_qt_modules(capsys, monkeypatch, columns: int, use_cli: b
 
 
 def test_show_list_versions(monkeypatch, capsys):
-    _html = (Path(__file__).parent / "data" / "mac-desktop.html").read_text("utf-8")
+    _html = (DATA_DIR / "windows-desktop-6121.html").read_text("utf-8")
     monkeypatch.setattr(MetadataFactory, "fetch_http", lambda *args: _html)
 
-    expect_file = Path(__file__).parent / "data" / "mac-desktop-expect.json"
-    expected = "\n".join(json.loads(expect_file.read_text("utf-8"))["qt"]["qt"]) + "\n"
+    expect_file = DATA_DIR / "windows-desktop-6121-expect.json"
+    expected = "\n".join(supported_rows(json.loads(expect_file.read_text("utf-8"))["qt"]["qt"])) + "\n"
 
     show_list(MetadataFactory(mac_qt))
     out, err = capsys.readouterr()
@@ -795,7 +867,7 @@ def test_show_list_bad_connection_for_checksum(monkeypatch, capsys, exception_cl
     monkeypatch.setattr(source, mock)
 
     cli = Cli()
-    cli.run("list-qt linux desktop --arch 6.4.0".split())
+    cli.run("list-qt linux desktop --arch 6.8.0".split())
     out, err = capsys.readouterr()
     sys.stdout.write(out)
     sys.stderr.write(err)
@@ -862,46 +934,47 @@ def test_fetch_http_download_error(monkeypatch, exception_on_error):
 
 
 @pytest.mark.parametrize(
-    "host, expected, all_arches",
+    "host, is_msvc, expected, all_arches",
     (
-        ("windows", "win32_mingw", ["win64_msvc2013_64", "win32_mingw", "win16_mingw"]),
-        ("windows", "win32_mingw", ["win64_msvc2013_64", "win32_mingw"]),
-        ("windows", "win1_mingw0", ["win64_msvc2013_64", "win_mingw900", "win1_mingw0"]),
-        ("windows", "win32_mingw1", ["win64_msvc2013_64", "win32_mingw", "win32_mingw1"]),
-        ("windows", "win64_mingw", ["win64_msvc2013_64", "win32_mingw900", "win64_mingw"]),
-        ("windows", "win64_mingw81", ["win64_msvc2013_64", "win64_mingw81", "win64_mingw"]),
-        ("windows", "win64_mingw73", ["win64_msvc2013_64", "win64_mingw53", "win64_mingw73"]),
-        ("windows", "win64_mingw", ["win64_msvc2013_64", "win64_mingw", "win64_mingw"]),
-        ("windows", EmptyMetadata(), []),
-        ("linux", "gcc_64", ["should not fetch arches"]),
-        ("mac", "clang_64", ["should not fetch arches"]),
+        ("windows", False, "win64_mingw", ["win64_llvm_mingw", "win64_mingw", "win64_msvc2022_64"]),
+        ("windows", False, "win64_mingw81", ["win64_msvc2013_64", "win64_mingw81", "win64_mingw"]),
+        ("windows", False, "win64_mingw73", ["win64_msvc2013_64", "win64_mingw53", "win64_mingw73"]),
+        ("windows", False, "win64_mingw", ["win64_msvc2013_64", "win64_mingw", "win64_mingw"]),
+        ("windows", False, EmptyMetadata(), []),
+        ("windows", False, EmptyMetadata(), ["win64_llvm_mingw", "win64_msvc2022_64"]),
+        ("windows", True, "win64_msvc2022_64", ["should not fetch arches"]),
+        ("linux", False, "linux_gcc_64", ["should not fetch arches"]),
+        ("linux_arm64", False, "linux_gcc_arm64", ["should not fetch arches"]),
+        ("mac", False, "clang_64", ["should not fetch arches"]),
     ),
 )
-def test_select_default_mingw(monkeypatch, host: str, expected: Union[str, Exception], all_arches: List[str]):
+def test_select_default_mingw(monkeypatch, host: str, is_msvc: bool, expected: Union[str, Exception], all_arches: List[str]):
     monkeypatch.setattr("aqt.metadata.MetadataFactory.fetch_arches", lambda *args, **kwargs: all_arches)
+    meta = MetadataFactory(ArchiveId("qt", host, "desktop"))
 
     if isinstance(expected, Exception):
         with pytest.raises(type(expected)) as e:
-            MetadataFactory(ArchiveId("qt", host, "desktop")).fetch_default_desktop_arch(Version("1.2.3"))
+            meta.fetch_default_desktop_arch(Version("6.8.0"), is_msvc)
         assert e.type is type(expected)
     else:
-        actual_arch = MetadataFactory(ArchiveId("qt", host, "desktop")).fetch_default_desktop_arch(Version("1.2.3"))
+        actual_arch = meta.fetch_default_desktop_arch(Version("6.8.0"), is_msvc)
         assert actual_arch == expected
 
 
 @pytest.mark.parametrize(
     "expected_result, installed_files",
     (
-        ("mingw73_32", ["mingw73_32/bin/qmake.exe", "msvc2017/bin/qmake.exe"]),
-        (None, ["msvc2017/bin/qmake.exe"]),
-        (None, ["mingw73_win/bin/qmake.exe"]),  # Bad directory: mingw73_win does not fit the mingw naming convention
-        (None, ["mingw73_32/bin/qmake", "msvc2017/bin/qmake.exe"]),
-        ("mingw81_32", ["mingw73_32/bin/qmake.exe", "mingw81_32/bin/qmake.exe"]),
-        ("mingw73_64", ["mingw73_64/bin/qmake.exe", "mingw73_32/bin/qmake.exe"]),
+        ("mingw_64", ["mingw_64/bin/qmake.exe", "msvc2022_64/bin/qmake.exe"]),
+        (None, ["msvc2022_64/bin/qmake.exe"]),
+        (None, ["mingw_win/bin/qmake.exe"]),  # Bad directory: mingw_win does not fit the mingw naming convention
+        (None, ["mingw_64/bin/qmake", "msvc2022_64/bin/qmake.exe"]),
+        ("mingw_64", ["llvm-mingw_64/bin/qmake.exe", "mingw_64/bin/qmake.exe"]),
+        ("mingw81_64", ["mingw73_64/bin/qmake.exe", "mingw81_64/bin/qmake.exe"]),
+        ("mingw73_64", ["mingw73_64/bin/qmake.exe", "mingw_64/bin/qmake.exe"]),
     ),
 )
 def test_find_installed_qt_mingw_dir(expected_result: str, installed_files: List[str]):
-    qt_ver = "6.3.0"
+    qt_ver = "6.8.0"
     host = "windows"
 
     # Setup a mock install directory that includes some installed files
@@ -916,18 +989,40 @@ def test_find_installed_qt_mingw_dir(expected_result: str, installed_files: List
         assert (actual_result.name if actual_result else None) == expected_result
 
 
+@pytest.mark.parametrize(
+    "host, is_msvc, installed_dir",
+    (
+        ("mac", False, "macos"),
+        ("linux", False, "gcc_64"),
+        ("linux", False, "gcc_arm64"),
+        ("windows", True, "msvc2022_64"),
+    ),
+)
+def test_find_installed_desktop_qt_dir(host: str, is_msvc: bool, installed_dir: str):
+    version = Version("6.12.0")
+    qmake = "bin/qmake.exe" if host == "windows" else "bin/qmake"
+    with TemporaryDirectory() as base_dir:
+        base_path = Path(base_dir)
+        assert QtRepoProperty.find_installed_desktop_qt_dir(host, base_path, version, is_msvc) is None
+        path = base_path / "6.12.0" / installed_dir / qmake
+        path.parent.mkdir(parents=True)
+        path.write_text("Mock installed file")
+        assert QtRepoProperty.find_installed_desktop_qt_dir(host, base_path, version, is_msvc) == path.parent.parent
+
+
 @pytest.mark.parametrize("long_listing", [False, True])
 @pytest.mark.parametrize("qt_version", ["6.8.3", "6.12.0", "6.14.0"])
-@pytest.mark.parametrize("versioned_since", [None, "6.12.0", "6.14.0"])
+@pytest.mark.parametrize("versioned_since", ["6.12.0", "6.14.0"])
 @pytest.mark.parametrize("missing", ["none", "unversioned", "index", "versioned"])
 def test_list_versioned_extensions(monkeypatch, long_listing, qt_version, missing, versioned_since):
     factory = MetadataFactory(ArchiveId("qt", "windows", "desktop"))
     arch = "win64_msvc2022_64"
     qt_digits = qt_version.replace(".", "")
     root = f"online/qtsdkrepository/windows_x86/extensions/qtwebengine/{qt_digits}"
-    threshold = Version(versioned_since) if versioned_since else None
-    is_versioned = threshold is not None and Version(qt_version) >= threshold
-    monkeypatch.setattr(QtRepoProperty, "known_extensions", lambda version: {"qtwebengine": threshold, "qtdummyext": None})
+    threshold = Version(versioned_since)
+    is_versioned = Version(qt_version) >= threshold
+    # qtdummyext stands for an extension that no listed Qt versions apart from Qt yet
+    monkeypatch.setattr(aqt.metadata, "KNOWN_EXTENSIONS", {"qtwebengine": threshold, "qtdummyext": Version("99.0.0")})
     monkeypatch.setattr(factory, "_fetch_module_metadata", lambda *args: {})
     requested = []
 
@@ -977,7 +1072,134 @@ def test_list_versioned_extensions(monkeypatch, long_listing, qt_version, missin
     assert len(requested) == len(set(requested))
 
 
-@pytest.mark.parametrize("qt_version", ["6.7.0", "6.8.0", "6.12.0"])
-def test_known_extensions_versioning(qt_version):
-    expected = {} if qt_version == "6.7.0" else {"qtpdf": Version("6.12.0"), "qtwebengine": Version("6.12.0")}
-    assert QtRepoProperty.known_extensions(Version(qt_version)) == expected
+def test_known_extensions_versioning():
+    assert KNOWN_EXTENSIONS == {"qtpdf": Version("6.12.0"), "qtwebengine": Version("6.12.0")}
+
+
+def doc_681_expected_archives() -> Set[str]:
+    _json = json.loads((DATA_DIR / "all_os-681-src-doc-example-expect.json").read_text("utf-8"))
+    return set(_json["doc"]["archives"])
+
+
+# The add-on modules of Qt 6.8.1 whose documentation has archives to download
+DOC_681_MODULES = [
+    "qt3d",
+    "qt5compat",
+    "qtactiveqt",
+    "qtbluetooth",
+    "qtcharts",
+    "qtdatavis3d",
+    "qtgraphs",
+    "qtgrpc",
+    "qthttpserver",
+    "qtimageformats",
+    "qtlocation",
+    "qtlottie",
+    "qtmultimedia",
+    "qtnetworkauth",
+    "qtnfc",
+    "qtpositioning",
+    "qtquick3d",
+    "qtquick3dphysics",
+    "qtquickeffectmaker",
+    "qtquicktimeline",
+    "qtremoteobjects",
+    "qtscxml",
+    "qtsensors",
+    "qtserialbus",
+    "qtserialport",
+    "qtshadertools",
+    "qtspeech",
+    "qtvirtualkeyboard",
+    "qtwaylandcompositor",
+    "qtwebchannel",
+    "qtwebsockets",
+    "qtwebview",
+]
+
+
+def test_doc_target():
+    assert ArchiveId.DOC_TARGET not in ArchiveId.TARGETS_FOR_HOST["all_os"]
+    assert ArchiveId("qt", "all_os", ArchiveId.DOC_TARGET).target == "qt"
+    for host in ("windows", "linux", "mac"):
+        with pytest.raises(ValueError) as e:
+            ArchiveId("qt", host, ArchiveId.DOC_TARGET)
+        assert format(e.value) == "Target 'qt' is invalid"
+
+    # The documentation is listed with list-doc, never with list-qt
+    with pytest.raises(SystemExit):
+        Cli().run(["list-qt", "all_os", ArchiveId.DOC_TARGET])
+
+
+@pytest.mark.parametrize(
+    "linesep, folder",
+    (("\n", "unix_line_endings_src"), ("\r\n", "windows_line_endings_src")),
+)
+def test_doc_extension(monkeypatch, linesep: str, folder: str):
+    monkeypatch.setattr(os, "linesep", linesep)
+    assert QtRepoProperty.doc_extension() == folder
+
+
+def mock_doc_updates(monkeypatch, linesep: str = "\n"):
+    folder = "windows_line_endings_src" if linesep == "\r\n" else "unix_line_endings_src"
+    url = re.compile(rf"^online/qtsdkrepository/all_os/qt/qt6_681_{folder}/Updates\.xml$")
+
+    def mock_fetch(self, rest_of_url, *args, **kwargs):
+        assert url.search(rest_of_url), f"Unexpected URL: {rest_of_url}"
+        return (DATA_DIR / "all_os-681-src-doc-example-update.xml").read_text("utf-8")
+
+    monkeypatch.setattr(os, "linesep", linesep)
+    monkeypatch.setattr(MetadataFactory, "fetch_http", mock_fetch)
+
+
+@pytest.mark.parametrize("linesep", ("\n", "\r\n"))
+def test_list_doc_archives(monkeypatch, linesep: str):
+    mock_doc_updates(monkeypatch, linesep)
+    meta = MetadataFactory(doc_qt, doc_query=DocQuery(Version("6.8.1"), False))
+    assert meta.request_type == "archives for doc"
+    assert set(meta.getList()) == doc_681_expected_archives()
+
+
+def test_list_doc_modules(monkeypatch):
+    mock_doc_updates(monkeypatch)
+    meta = MetadataFactory(doc_qt, doc_query=DocQuery(Version("6.8.1"), True))
+    assert meta.request_type == "modules for doc"
+    assert meta.getList() == DOC_681_MODULES
+    assert MetadataFactory(doc_qt).fetch_doc_modules(Version("6.8.1")) == DOC_681_MODULES
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    (
+        ("list-doc 6.8.1", sorted(doc_681_expected_archives())),
+        ("list-doc 6.8.1 --modules", DOC_681_MODULES),
+        ("list-doc 6.8.1 -m", DOC_681_MODULES),
+    ),
+)
+def test_list_doc_cli(monkeypatch, capsys, command: str, expected: List[str]):
+    mock_doc_updates(monkeypatch)
+
+    cli = Cli()
+    assert 0 == cli.run(command.split())
+    out, err = capsys.readouterr()
+    assert not err
+    assert out.strip().split() == expected
+
+
+@pytest.mark.parametrize(
+    "command, expect_err",
+    (
+        ("list-doc 6.7.3", "ERROR   : This aqt installs Qt 6.8.0 and newer; Qt 6.7.3 is older than that."),
+        ("list-doc 5.15.2 --modules", "ERROR   : This aqt installs Qt 6.8.0 and newer; Qt 5.15.2 is older than that."),
+    ),
+)
+def test_list_doc_old_qt(monkeypatch, capsys, command: str, expect_err: str):
+    def _mock(*args, **kwargs):
+        assert False, "Fetched metadata for a Qt that aqt does not install"
+
+    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock)
+
+    cli = Cli()
+    assert 1 == cli.run(command.split())
+    out, err = capsys.readouterr()
+    assert err.strip() == expect_err

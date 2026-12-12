@@ -4,11 +4,13 @@ import os
 import re
 from itertools import groupby
 from pathlib import Path
-from typing import Dict, Iterable, List, Set
+from typing import Dict, Iterable, List, Optional, Set
 
 import pytest
 
+import aqt.metadata
 from aqt.archives import (
+    DocArchives,
     ModuleToPackage,
     QtArchives,
     QtPackage,
@@ -30,19 +32,22 @@ def setup():
     Settings.load_settings(os.path.join(os.path.dirname(__file__), "data", "settings.ini"))
 
 
+def windows_680_update_xml(self, url: str, silent: bool = False) -> Optional[str]:
+    """Qt 6.8.0's Updates.xml for Windows, cut down to a few modules; the extensions have none"""
+    if "/extensions/" in url:
+        return None
+    return (Path(__file__).parent / "data" / "windows-680-update.xml").read_text("utf-8")
+
+
 @pytest.mark.parametrize(
-    "os_name, version, arch, datafile",
+    "os_name, version, arch",
     [
-        ("windows", "5.15.0", "win64_msvc2019_64", "windows-5150-update.xml"),
-        ("windows", "5.15.0", "win64_mingw81", "windows-5150-update.xml"),
-        ("windows", "5.14.0", "win64_mingw73", "windows-5140-update.xml"),
+        ("windows", "6.8.0", "win64_msvc2022_64"),
+        ("windows", "6.8.0", "win64_mingw"),
     ],
 )
-def test_parse_update_xml(monkeypatch, os_name, version, arch, datafile):
-    def _mock(self, url):
-        return (Path(__file__).parent / "data" / datafile).read_text("utf-8")
-
-    monkeypatch.setattr(QtArchives, "_download_update_xml", _mock)
+def test_parse_update_xml(monkeypatch, os_name, version, arch):
+    monkeypatch.setattr(QtArchives, "_download_update_xml", windows_680_update_xml)
 
     qt_archives = QtArchives(os_name, "desktop", version, arch, Settings.baseurl)
     assert qt_archives.archives is not None
@@ -83,7 +88,7 @@ def test_qtarchive_parse_corrupt_xmlfile(monkeypatch, corrupt_xmlfile):
     )
 
     with pytest.raises(ArchiveListError) as error:
-        QtArchives("mac", "desktop", "1.2.3", "clang", Settings.baseurl)
+        QtArchives("mac", "desktop", "6.8.0", "clang_64", Settings.baseurl)
     assert error.type == ArchiveListError
     assert format(error.value) == "Downloaded metadata is corrupted. mismatched tag: line 1, column 15"
 
@@ -91,44 +96,57 @@ def test_qtarchive_parse_corrupt_xmlfile(monkeypatch, corrupt_xmlfile):
 @pytest.mark.parametrize(
     "arch, requested_module_names, has_nonexistent_modules",
     (
-        ("win32_mingw73", ("qtlottie", "qtcharts"), False),
-        ("win32_mingw73", ("all",), False),
-        ("win32_msvc2017", ("debug_info", "qtwebengine"), False),
-        ("win64_mingw73", ("qtlottie", "qtcharts"), False),
-        ("win64_msvc2015_64", ("debug_info", "qtnetworkauth"), False),
-        ("win64_msvc2017_64", ("debug_info", "qtwebengine"), False),
-        ("win64_msvc2017_64", ("all",), False),
-        ("win32_mingw73", ("debug_info", "qtwebengine"), True),
-        ("win64_mingw73", ("debug_info", "qtwebengine"), True),
-        ("win64_msvc2015_64", ("qtwebengine", "nonexistent"), True),
+        ("win64_mingw", ("qtlottie", "qtcharts"), False),
+        ("win64_mingw", ("all",), False),
+        ("win64_msvc2022_64", ("debug_info", "qtnetworkauth"), False),
+        ("win64_msvc2022_64", ("qtcharts.debug_information", "qtpositioning"), False),
+        ("win64_msvc2022_64", ("all",), False),
+        ("win64_mingw", ("qtwebengine", "qt3d"), True),
+        ("win64_llvm_mingw", ("debug_info", "qtlottie"), True),
+        ("win64_msvc2022_64", ("qtwebengine", "nonexistent"), True),
     ),
 )
 def test_qt_archives_modules(monkeypatch, arch, requested_module_names, has_nonexistent_modules: bool):
-    def _mock(self, *args):
-        return (Path(__file__).parent / "data" / "windows-5140-update.xml").read_text("utf-8")
+    monkeypatch.setattr(QtArchives, "_download_update_xml", windows_680_update_xml)
 
-    monkeypatch.setattr(QtArchives, "_download_update_xml", _mock)
+    expect_json = json.loads((Path(__file__).parent / "data" / "windows-680-expect.json").read_text("utf-8"))
 
-    expect_json = json.loads((Path(__file__).parent / "data" / "windows-5140-expect.json").read_text("utf-8"))
+    os_name, target, base, version = "windows", "desktop", "https://example.com", Version("6.8.0")
+    qt_base = "QT-BASE"
+
+    if has_nonexistent_modules:
+        expect_help = [f"Please use 'aqt list-qt {os_name} {target} --modules {version} <arch>' to show modules available."]
+        for unexpected_module in requested_module_names:
+            with pytest.raises(NoPackageFound) as e:
+                mod_names = ("qtcharts", unexpected_module)
+                QtArchives(os_name, target, str(version), arch, base, modules=mod_names)
+            assert e.type == NoPackageFound
+            assert unexpected_module in str(e.value), "Message should include the missing module"
+            assert e.value.suggested_action == expect_help
+        return
+
     expected = expect_json["modules_metadata_by_arch"][arch]
     base_expected = expect_json["qt_base_pkgs_by_arch"][arch]
 
-    os_name, target, base, version = "windows", "desktop", "https://example.com", Version("5.14.0")
-    qt_base = "QT-BASE"
+    def module_of(package_name: str) -> str:
+        # qt.qt6.680.addons.qtcharts.debug_information.win64_mingw is the module qtcharts.debug_information
+        match = re.match(r"^qt\.qt6\.680\.(?:addons\.)?(.+)\." + arch + r"$", package_name)
+        assert match, f"QtArchive includes package named '{package_name}' with unexpected naming convention"
+        return match.group(1)
 
     def locate_module_data(haystack: Iterable[Dict[str, str]], name: str) -> Dict[str, str]:
         if name == qt_base:
             return base_expected
         for mod_meta in haystack:
-            if mod_meta["Name"] == f"qt.qt5.5140.{name}.{arch}":
+            if module_of(mod_meta["Name"]) == name:
                 return mod_meta
         return {}
 
     def verify_qt_package_stride(pkgs: Iterable[QtPackage], expect: Dict[str, str]):
-        # https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt5_5140/
-        # qt.qt5.5140.qtcharts.win32_mingw73/5.14.0-0-202108190846qtcharts-windows-win32_mingw73.7z
+        # https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_680/qt6_680/
+        # qt.qt6.680.addons.qtcharts.win64_mingw/6.8.0-0-202410030750qtcharts-Windows-...-X86_64.7z
 
-        url_begin = "online/qtsdkrepository/windows_x86/desktop/qt5_5140"
+        url_begin = "online/qtsdkrepository/windows_x86/desktop/qt6_680/qt6_680"
         expected_archive_url_pattern = re.compile(
             r"^" + re.escape(url_begin) + "/(" + expect["Name"] + ")/" + re.escape(expect["Version"]) + r"(.+\.7z)$"
         )
@@ -147,38 +165,28 @@ def test_qt_archives_modules(monkeypatch, arch, requested_module_names, has_none
             expected_7z_files.remove(archive_name)
         assert len(expected_7z_files) == 0, "Actual number of packages was fewer than expected"
 
-    if has_nonexistent_modules:
-        expect_help = [f"Please use 'aqt list-qt {os_name} {target} --modules {version} <arch>' to show modules available."]
-        for unexpected_module in requested_module_names:
-            with pytest.raises(NoPackageFound) as e:
-                mod_names = ("qtcharts", unexpected_module)
-                QtArchives(os_name, target, str(version), arch, base, modules=mod_names)
-            assert e.type == NoPackageFound
-            assert unexpected_module in str(e.value), "Message should include the missing module"
-            assert e.value.suggested_action == expect_help
-        return
-
     is_all_modules = "all" in requested_module_names
     qt_pkgs = QtArchives(
         os_name, target, str(version), arch, base, modules=requested_module_names, all_extra=is_all_modules
     ).archives
 
     if is_all_modules:
-        requested_module_names = [module["Name"].split(".")[-2] for module in expected]
+        requested_module_names = [module_of(module["Name"]) for module in expected]
 
     unvisited_modules = {*requested_module_names, qt_base}
 
     # This assumes that qt_pkgs are in a specific order
     for pkg_update_name, qt_packages in groupby(qt_pkgs, lambda x: x.pkg_update_name):
-        match = re.match(r"^qt\.qt5\.5140(\.addons\.\w+|\.\w+|)\." + arch + r"$", pkg_update_name)
-        assert match, f"QtArchive includes package named '{pkg_update_name}' with unexpected naming convention"
-        mod_name = match.group(1)
-        mod_name = mod_name[1:] if mod_name else qt_base
+        mod_name = qt_base if pkg_update_name == f"qt.qt6.680.{arch}" else module_of(pkg_update_name)
         assert mod_name in unvisited_modules
         unvisited_modules.remove(mod_name)
         expected_meta = locate_module_data(expected, mod_name)
         qt_packages = list(qt_packages)
         verify_qt_package_stride(qt_packages, expected_meta)
+        # Every archive says which module it is part of, and how many archives its package has
+        for qt_package in qt_packages:
+            assert qt_package.module == ("" if mod_name == qt_base else mod_name)
+            assert qt_package.archives_of_package == len(qt_packages)
 
     assert len(unvisited_modules) == 0, f"Failed to produce packages for {unvisited_modules}"
 
@@ -223,38 +231,38 @@ def test_module_to_package():
     assert len(mapping) == 0, "There must be no remaining module names"
 
 
-qt_5140_xml_weird_module = """
+qt_680_xml_weird_module = """
 <Updates>
  <PackageUpdate>
-  <Name>qt.qt5.5140.qtcharts.win32_mingw73</Name>
+  <Name>qt.qt6.680.addons.qtcharts.win64_mingw</Name>
   <DisplayName>Qt Charts</DisplayName>
   <Description>blah blah blah</Description>
-  <Version>5.14.0-0-201912110700</Version>
-  <ReleaseDate>2019-12-11</ReleaseDate>
-  <Dependencies>qt.qt5.5140.doc.qtcharts, qt.qt5.5140.examples.qtcharts</Dependencies>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Dependencies>qt.qt6.680.doc.qtcharts, qt.qt6.680.examples.qtcharts</Dependencies>
   <AutoDependOn/>
   <DownloadableArchives>weird-qtcharts.7z</DownloadableArchives>
   <UpdateFile CompressedSize="791213" OS="Any" UncompressedSize="8196243"/>
  </PackageUpdate>
  <PackageUpdate>
-  <Name>qt.qt5.5140.win32_mingw73</Name>
-  <DisplayName>Mingw 32-bit</DisplayName>
+  <Name>qt.qt6.680.win64_mingw</Name>
+  <DisplayName>MinGW 64-bit</DisplayName>
   <Description>blah blah blah</Description>
-  <Version>5.14.0-0-201912110700</Version>
-  <ReleaseDate>2019-12-11</ReleaseDate>
-  <Dependencies>qt.tools.qtcreator, qt.qt5.5140.doc, qt.qt5.5140.examples</Dependencies>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Dependencies>qt.tools.qtcreator, qt.qt6.680.doc, qt.qt6.680.examples</Dependencies>
   <AutoDependOn/>
   <DownloadableArchives>qtbase-mingw.7z, other-mingw.7z</DownloadableArchives>
   <UpdateFile CompressedSize="81303586" OS="Any" UncompressedSize="540178217"/>
  </PackageUpdate>
  <PackageUpdate>
-  <Name>qt.qt5.5140.debug_info.win32_mingw73</Name>
-  <DisplayName>Desktop Mingw 32-bit debug information files</DisplayName>
-  <Description>Qt 5.14.0 debug information files for Desktop Mingw 32-bit</Description>
-  <Version>5.14.0-0-201912110700</Version>
-  <ReleaseDate>2019-12-11</ReleaseDate>
-  <AutoDependOn>qt.qt5.5140.debug_info, qt.qt5.5140.win32_mingw73</AutoDependOn>
-  <Dependencies>qt.qt5.5140.win32_mingw73</Dependencies>
+  <Name>qt.qt6.680.debug_info.win64_mingw</Name>
+  <DisplayName>Desktop MinGW 64-bit debug information files</DisplayName>
+  <Description>Qt 6.8.0 debug information files for Desktop MinGW 64-bit</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.debug_info, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
   <DownloadableArchives>qtbase-debug_info.7z, weird-debug_info.7z, somethingELSE-debug_info.7z</DownloadableArchives>
   <UpdateFile CompressedSize="459720623" OS="Any" UncompressedSize="3579147640"/>
  </PackageUpdate>
@@ -264,10 +272,10 @@ qt_5140_xml_weird_module = """
 
 def make_qt_archives(subarchives, modules, is_include_base) -> QtArchives:
     return QtArchives(
-        "mac",
+        "windows",
         "desktop",
-        "5.14.0",
-        "win32_mingw73",
+        "6.8.0",
+        "win64_mingw",
         "www.example.com",
         subarchives,
         modules,
@@ -314,10 +322,15 @@ def test_archives_weird_module_7z_name(
     is_include_base: bool,
     expect_archives: Set[str],
 ):
-    monkeypatch.setattr("aqt.archives.getUrl", lambda *args: qt_5140_xml_weird_module)
+    def get_url(url, *args):
+        if "/extensions/" in url:
+            raise ArchiveDownloadError(f"Failed to retrieve file at {url}")
+        return qt_680_xml_weird_module
+
+    monkeypatch.setattr("aqt.archives.getUrl", get_url)
     monkeypatch.setattr(
         "aqt.archives.get_hash",
-        lambda *args, **kwargs: hashlib.sha256(bytes(qt_5140_xml_weird_module, "utf-8")).hexdigest(),
+        lambda *args, **kwargs: hashlib.sha256(bytes(qt_680_xml_weird_module, "utf-8")).hexdigest(),
     )
 
     qt_archives = make_qt_archives(subarchives, modules, is_include_base)
@@ -328,7 +341,7 @@ def test_archives_weird_module_7z_name(
 @pytest.mark.parametrize(
     "in_file,expect_out_file",
     [
-        ("windows-5140-update.xml", "windows-5140-expect.json"),
+        ("windows-680-update.xml", "windows-680-expect.json"),
     ],
 )
 def test_parse_updates(in_file: str, expect_out_file: str):
@@ -357,14 +370,13 @@ def test_parse_updates(in_file: str, expect_out_file: str):
                         count += 1
                         assert item in expect["AutoDependOn"]
                     assert count == len(expect["AutoDependOn"])
-                    for item in entry.dependencies:
-                        assert item in [expect["Dependencies"]]
+                    assert list(entry.dependencies) == expect.get("Dependencies", [])
 
 
 @pytest.mark.parametrize(
     "target,in_file,expect_depend",
     [
-        ("qt.qt5.5140.qtcharts.win32_mingw73", "windows-5140-update.xml", "qt.tools.win32_mingw730"),
+        ("qt.qt6.680.addons.qtcharts.win64_mingw", "windows-680-update.xml", "qt.tools.win64_mingw1310"),
     ],
 )
 def test_get_module_to_package(target: str, in_file: str, expect_depend: str):
@@ -465,13 +477,14 @@ def test_install_versioned_extensions(monkeypatch, modules, all_extra, expected,
         )
 
 
-@pytest.mark.parametrize("threshold", [None, Version("6.14.0")])
+@pytest.mark.parametrize("threshold", [Version("6.12.1"), Version("6.14.0")])
 @pytest.mark.parametrize("qualified", [False, True])
 def test_install_unversioned_extension(monkeypatch, threshold, qualified):
     from aqt.exceptions import CliInputError
-    from aqt.metadata import MetadataFactory, QtRepoProperty
+    from aqt.metadata import MetadataFactory
 
-    monkeypatch.setattr(QtRepoProperty, "known_extensions", lambda version: {"qtdummyext": threshold})
+    # An extension is unversioned for a Qt older than the first release that versions it
+    monkeypatch.setitem(aqt.metadata.KNOWN_EXTENSIONS, "qtdummyext", threshold)
 
     def no_discovery(*args, **kwargs):
         pytest.fail("Unversioned extensions must not trigger version discovery")
@@ -538,8 +551,8 @@ def _no_file(url, *args, **kwargs):
 
 
 @pytest.fixture()
-def windows_5140_xml():
-    return (Path(__file__).parent / "data" / "windows-5140-update.xml").read_text("utf-8")
+def windows_680_xml():
+    return (Path(__file__).parent / "data" / "windows-680-update.xml").read_text("utf-8")
 
 
 @pytest.fixture()
@@ -549,21 +562,21 @@ def allow_missing_hash():
     Settings.set_allow_missing_hash_for_session(False)
 
 
-def test_update_xml_without_checksum_is_an_error(monkeypatch, windows_5140_xml):
-    monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: windows_5140_xml)
+def test_update_xml_without_checksum_is_an_error(monkeypatch, windows_680_xml):
+    monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: windows_680_xml)
     monkeypatch.setattr("aqt.archives.get_hash", _no_checksum)
 
     with pytest.raises(MissingChecksumError) as error:
-        QtArchives("windows", "desktop", "5.14.0", "win64_mingw73", Settings.baseurl)
+        QtArchives("windows", "desktop", "6.8.0", "win64_mingw", Settings.baseurl)
     assert "could not be downloaded, so the file cannot be checked" in format(error.value)
     assert "--UNSAFE-allow-missing-hash" in format(error.value)
 
 
-def test_update_xml_without_checksum_with_the_flag(monkeypatch, caplog, windows_5140_xml, allow_missing_hash):
-    monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: windows_5140_xml)
+def test_update_xml_without_checksum_with_the_flag(monkeypatch, caplog, windows_680_xml, allow_missing_hash):
+    monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: windows_680_xml)
     monkeypatch.setattr("aqt.archives.get_hash", _no_checksum)
 
-    qt_archives = QtArchives("windows", "desktop", "5.14.0", "win64_mingw73", Settings.baseurl)
+    qt_archives = QtArchives("windows", "desktop", "6.8.0", "win64_mingw", Settings.baseurl)
     assert qt_archives.archives
     assert "without a check: its checksum could not be downloaded" in caplog.text
 
@@ -573,14 +586,14 @@ def test_missing_update_xml_without_checksum_is_an_unknown_version(monkeypatch):
     monkeypatch.setattr("aqt.archives.get_hash", _no_checksum)
 
     with pytest.raises(ArchiveListError) as error:
-        QtArchives("windows", "desktop", "5.16.0", "win64_mingw73", Settings.baseurl)
-    assert format(error.value).startswith("Failed to locate XML data for Qt version '5.16.0'.")
+        QtArchives("windows", "desktop", "6.8.9", "win64_mingw", Settings.baseurl)
+    assert format(error.value).startswith("Failed to locate XML data for Qt version '6.8.9'.")
 
 
-def test_probed_update_xml_without_checksum(monkeypatch, windows_5140_xml):
-    monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: windows_5140_xml)
+def test_probed_update_xml_without_checksum(monkeypatch, windows_680_xml):
+    monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: windows_680_xml)
     monkeypatch.setattr("aqt.archives.get_hash", lambda *args, **kwargs: b"")
-    qt_archives = QtArchives("windows", "desktop", "5.14.0", "win64_mingw73", Settings.baseurl)
+    qt_archives = QtArchives("windows", "desktop", "6.8.0", "win64_mingw", Settings.baseurl)
 
     # A probe, such as for an extension, refuses a file that exists without a checksum
     monkeypatch.setattr("aqt.archives.get_hash", _no_checksum)
@@ -590,3 +603,127 @@ def test_probed_update_xml_without_checksum(monkeypatch, windows_5140_xml):
     # and finds nothing where the file does not exist
     monkeypatch.setattr("aqt.archives.getUrl", _no_file)
     assert qt_archives._download_update_xml("online/qtsdkrepository/some/Updates.xml", silent=True) is None
+
+
+@pytest.fixture()
+def doc_681_repository(monkeypatch) -> List[str]:
+    """Serves Qt 6.8.1's documentation, and returns the list of paths asked for"""
+    requested: List[str] = []
+    xml = (Path(__file__).parent / "data" / "all_os-681-src-doc-example-update.xml").read_text("utf-8")
+
+    def download(self, url, silent=False):
+        requested.append(url)
+        if not url.startswith("online/qtsdkrepository/all_os/qt/qt6_681_"):
+            raise ArchiveDownloadError(f"Failed to retrieve file at {url}")
+        return xml
+
+    monkeypatch.setattr(QtArchives, "_download_update_xml", download)
+    return requested
+
+
+def doc_681_archives_of(name: str) -> List[str]:
+    return json.loads((Path(__file__).parent / "data" / "all_os-681-src-doc-example-expect.json").read_text("utf-8"))[name][
+        "archives"
+    ]
+
+
+@pytest.mark.parametrize(
+    "linesep, folder", (("\n", "qt6_681_unix_line_endings_src"), ("\r\n", "qt6_681_windows_line_endings_src"))
+)
+def test_doc_archives(monkeypatch, doc_681_repository, linesep, folder):
+    monkeypatch.setattr(os, "linesep", linesep)
+    packages = DocArchives("6.8.1", Settings.baseurl).get_packages()
+
+    # Only the documentation's own Updates.xml is read: the extensions keep no documentation
+    assert doc_681_repository == [f"online/qtsdkrepository/all_os/qt/{folder}/Updates.xml"]
+    assert sorted(package.name for package in packages) == doc_681_archives_of("doc")
+    for package in packages:
+        assert package.pkg_update_name == "qt.qt6.681.doc"
+        assert package.module == ""
+        assert package.archive_install_path == "Docs/Qt-6.8.1"
+        assert package.archives_of_package == len(packages)
+        assert package.archive_path == (
+            f"online/qtsdkrepository/all_os/qt/{folder}/qt.qt6.681.doc/6.8.1-0-202411221531{package.archive}"
+        )
+    config = DocArchives("6.8.1", Settings.baseurl).get_target_config()
+    assert (config.os_name, config.target, config.arch) == ("all_os", "qt", "doc")
+
+
+@pytest.mark.parametrize(
+    "subarchives, modules, expect_archives",
+    (
+        (None, ["qtcharts"], {*doc_681_archives_of("doc"), "qtcharts"}),
+        # --archives filters the documentation of Qt itself, and not that of a module
+        (["qtcore", "qtgui"], ["qtcharts", "qtlottie"], {"qtcore", "qtgui", "qtcharts", "qtlottieanimation"}),
+        (["qtcore"], None, {"qtcore"}),
+    ),
+)
+def test_doc_archives_modules(doc_681_repository, subarchives, modules, expect_archives):
+    packages = DocArchives("6.8.1", Settings.baseurl, subarchives=subarchives, modules=modules).get_packages()
+    assert {package.name for package in packages} == expect_archives
+    # The archives of Qt's own documentation that the install takes, which --archives makes fewer
+    taken = [package for package in packages if package.pkg_update_name == "qt.qt6.681.doc"]
+    assert len(taken) == (len(subarchives) if subarchives else len(doc_681_archives_of("doc")))
+    for package in packages:
+        if package.pkg_update_name == "qt.qt6.681.doc":
+            assert package.module == ""
+            assert package.archives_of_package == len(taken)
+        else:
+            assert package.module in modules
+            assert package.pkg_update_name == f"qt.qt6.681.doc.{package.module}"
+            assert package.archives_of_package == 1
+        assert package.archive_install_path == "Docs/Qt-6.8.1"
+
+
+def test_doc_archives_all_modules(doc_681_repository):
+    packages = DocArchives("6.8.1", Settings.baseurl, modules=["all"], all_extra=True).get_packages()
+    xml = (Path(__file__).parent / "data" / "all_os-681-src-doc-example-update.xml").read_text("utf-8")
+    doc_packages = {
+        update.name
+        for update in Updates.fromstring(Settings.baseurl, xml).get()
+        if update.name.startswith("qt.qt6.681.doc") and update.downloadable_archives
+    }
+    # Every package of the documentation, and nothing of the sources or the examples
+    assert {package.pkg_update_name for package in packages} == doc_packages
+    assert len(doc_packages) > 30
+
+
+def test_doc_archives_all_modules_name_each_module(doc_681_repository):
+    packages = DocArchives("6.8.1", Settings.baseurl, modules=["all"], all_extra=True).get_packages()
+    # The same module as `--modules qtcharts` names it
+    assert {package.module for package in packages if package.pkg_update_name == "qt.qt6.681.doc.qtcharts"} == {"qtcharts"}
+    assert {package.module for package in packages if package.pkg_update_name == "qt.qt6.681.doc"} == {""}
+
+
+def test_doc_archives_nonexistent_module(doc_681_repository):
+    with pytest.raises(NoPackageFound) as error:
+        DocArchives("6.8.1", Settings.baseurl, modules=["qtcharts", "nonexistent"])
+    assert "['nonexistent']" in str(error.value)
+    assert error.value.suggested_action == [
+        "Please use 'aqt list-doc 6.8.1 --modules' to show the modules that have documentation."
+    ]
+
+
+def test_doc_archives_of_an_unknown_version(monkeypatch):
+    monkeypatch.setattr("aqt.archives.getUrl", _no_file)
+    monkeypatch.setattr("aqt.archives.get_hash", _no_checksum)
+    with pytest.raises(ArchiveListError) as error:
+        DocArchives("6.8.9", Settings.baseurl)
+    assert format(error.value) == "Failed to locate XML data for the documentation of Qt version '6.8.9'."
+
+
+@pytest.mark.parametrize("version", ("6.7.3", "5.15.2"))
+def test_qt_archives_refuse_a_qt_older_than_the_oldest_supported(monkeypatch, version):
+    from aqt.exceptions import CliInputError
+
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("A Qt older than the oldest supported must be refused before downloading metadata")
+
+    monkeypatch.setattr(QtArchives, "_download_update_xml", unexpected_download)
+    message = f"This aqt installs Qt 6.8.0 and newer; Qt {version} is older than that."
+    with pytest.raises(CliInputError) as error:
+        QtArchives("windows", "desktop", version, "win64_mingw", Settings.baseurl)
+    assert format(error.value) == message
+    with pytest.raises(CliInputError) as error:
+        DocArchives(version, Settings.baseurl)
+    assert format(error.value) == message

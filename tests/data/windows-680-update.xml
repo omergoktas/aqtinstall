@@ -1,0 +1,426 @@
+<Updates>
+ <ApplicationName>{AnyApplication}</ApplicationName>
+ <ApplicationVersion>1.0.0</ApplicationVersion>
+ <Checksum>true</Checksum>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons</Name>
+  <DisplayName>Additional Libraries</DisplayName>
+  <Description>Additional Libraries for Qt 6.8.0.&lt;br&gt;&lt;br&gt;Most of the additional libraries are available under commercial licenses from The Qt Company, or under GPL v3. For open source use, please note the additional requirements compared to LGPL v3.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn/>
+  <Default>false</Default>
+  <SortingPriority>3</SortingPriority>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>d368cbdf6a294ae98e6300fbdee741acf1145e4f</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtcharts</Name>
+  <DisplayName>Qt Charts</DisplayName>
+  <Description>The Qt Charts API lets you easily create interactive and dynamic 2D charts using C++ and/or Qt Quick.&lt;br&gt;&lt;br&gt;This component is available under commercial licenses from The Qt Company, or under GPL v3. For open source use, please note the additional requirements compared to LGPL v3.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Default>false</Default>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.doc.qtcharts, qt.qt6.680.examples.qtcharts</Dependencies>
+  <AutoDependOn/>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>4e6981875dff764ce367e3bb647059fec7cea491</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtcharts.debug_information</Name>
+  <DisplayName>Qt Charts debug information</DisplayName>
+  <Description/>
+  <Version>6.8.0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.addons.qtcharts</Dependencies>
+  <AutoDependOn>qt.qt6.680.addons.qtcharts, qt.qt6.680.debug_info</AutoDependOn>
+  <Virtual>true</Virtual>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>be422a7e06423dd0f5c346219a9baf1e32e6a3af</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtcharts.debug_information.win64_mingw</Name>
+  <DisplayName>Qt Charts debug information for MinGW 13.1.0 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.addons.qtcharts</Dependencies>
+  <AutoDependOn>qt.qt6.680.addons.qtcharts, qt.qt6.680.addons.qtcharts.debug_information, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Virtual>true</Virtual>
+  <DownloadableArchives>qtcharts-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64-debug-symbols.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="22805738" OS="Any" UncompressedSize="142790306"/>
+  <SHA1>365353e15738af9894b7a42b07e7952de74ce13c</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtcharts.debug_information.win64_msvc2022_64</Name>
+  <DisplayName>Qt Charts debug information for MSVC 2022 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.addons.qtcharts</Dependencies>
+  <AutoDependOn>qt.qt6.680.addons.qtcharts, qt.qt6.680.addons.qtcharts.debug_information, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Virtual>true</Virtual>
+  <DownloadableArchives>qtcharts-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64-debug-symbols.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="13338390" OS="Any" UncompressedSize="102121512"/>
+  <SHA1>cbafce8aa748265d2cc25014c4c9b6997ed72cd8</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtcharts.win64_llvm_mingw</Name>
+  <DisplayName>Qt Charts for llvm-mingw 17.0.6 64-bit with clang compiler</DisplayName>
+  <Description/>
+  <Version>6.8.0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtcharts, qt.qt6.680.win64_llvm_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_llvm_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtcharts-Windows-Windows_11_23H2-Clang-Windows-Windows_11_23H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="667405" OS="Any" UncompressedSize="5586817"/>
+  <SHA1>a8b56a110dd2f2296c551641caebc4d206c86098</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtcharts.win64_mingw</Name>
+  <DisplayName>Qt Charts for MinGW 13.1.0 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtcharts, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtcharts-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="792753" OS="Any" UncompressedSize="8642009"/>
+  <SHA1>72e8e60e2c8cd2f4f83443a9ea138a3697fd6d86</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtcharts.win64_msvc2022_64</Name>
+  <DisplayName>Qt Charts for MSVC 2022 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtcharts, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_msvc2022_64</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtcharts-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="1717488" OS="Any" UncompressedSize="15411239"/>
+  <SHA1>ec18c38a43bb6080a8e18a347b63eb21f2860322</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtlottie</Name>
+  <DisplayName>Qt Lottie Animation</DisplayName>
+  <Description>Qt Lottie Animation provides a QML API for rendering graphics and animations that are exported in JSON format by the Bodymovin plugin for Adobe After Effects.&lt;br&gt;&lt;br&gt;This component is available under commercial licenses from The Qt Company, or under GPL v3. For open source use, please note the additional requirements compared to LGPL v3.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Default>false</Default>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.doc.qtlottie, qt.qt6.680.examples.qtlottie</Dependencies>
+  <AutoDependOn/>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>611508a3aa862898e696f32483eb8603b93b8b00</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtlottie.win64_mingw</Name>
+  <DisplayName>Qt Lottie Animation for MinGW 13.1.0 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtlottie, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtlottie-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="147470" OS="Any" UncompressedSize="839930"/>
+  <SHA1>f8e12d55de8020d82f02a52f4f6aaaa43c335048</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtlottie.win64_msvc2022_64</Name>
+  <DisplayName>Qt Lottie Animation for MSVC 2022 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtlottie, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_msvc2022_64</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtlottie-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="336755" OS="Any" UncompressedSize="2191509"/>
+  <SHA1>774c386745f7070909cb01cfc276e7c4888a5e13</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtmultimedia</Name>
+  <DisplayName>Qt Multimedia</DisplayName>
+  <Description>Qt Multimedia provides a rich set of QML types and C++ classes to handle multimedia content.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Default>false</Default>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.doc.qtmultimedia, qt.qt6.680.examples.qtmultimedia</Dependencies>
+  <AutoDependOn/>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>ccbb3e944d97dad3192f31c907f5e63e4dd743f0</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtmultimedia.win64_mingw</Name>
+  <DisplayName>Qt Multimedia for MinGW 13.1.0 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtmultimedia, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtmultimedia-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="17592670" OS="Any" UncompressedSize="106002272"/>
+  <SHA1>bee8d46b5fd29d28068e494d7c5e91a3cda5aea0</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtmultimedia.win64_msvc2022_64</Name>
+  <DisplayName>Qt Multimedia for MSVC 2022 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtmultimedia, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_msvc2022_64</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtmultimedia-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="19850865" OS="Any" UncompressedSize="202365173"/>
+  <SHA1>80c9af48a0cf1ba5a05eeb62ebef01e605b224ca</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtnetworkauth</Name>
+  <DisplayName>Qt Network Authorization</DisplayName>
+  <Description>Qt Network Authorization provides a set of APIs that enable Qt applications to obtain limited access to online accounts and HTTP services without exposing users' passwords.&lt;br&gt;&lt;br&gt;This component is available under commercial licenses from The Qt Company, or under GPL v3. For open source use, please note the additional requirements compared to LGPL v3.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Default>false</Default>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.doc.qtnetworkauth, qt.qt6.680.examples.qtnetworkauth</Dependencies>
+  <AutoDependOn/>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>85cc98fd460346f8f09eb3d7794fd09f4c450ee7</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtnetworkauth.win64_mingw</Name>
+  <DisplayName>Qt Network Authorization for MinGW 13.1.0 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtnetworkauth, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtnetworkauth-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="102023" OS="Any" UncompressedSize="633209"/>
+  <SHA1>8a64d570dfbe3bc5b1005b386ad142aaa5901ea5</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtnetworkauth.win64_msvc2022_64</Name>
+  <DisplayName>Qt Network Authorization for MSVC 2022 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtnetworkauth, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_msvc2022_64</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtnetworkauth-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="209751" OS="Any" UncompressedSize="1328985"/>
+  <SHA1>3fd9aaccfa097f248b47e5b5f0925a08a0013ebe</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtpositioning</Name>
+  <DisplayName>Qt Positioning</DisplayName>
+  <Description>The Qt Positioning API provides positioning information via QML and C++ interfaces.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Default>false</Default>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.doc.qtpositioning, qt.qt6.680.examples.qtpositioning</Dependencies>
+  <AutoDependOn/>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>0bd00633dda4cc831a580e7a2636233afea56220</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtpositioning.win64_mingw</Name>
+  <DisplayName>Qt Positioning for MinGW 13.1.0 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtpositioning, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtpositioning-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="395167" OS="Any" UncompressedSize="2723470"/>
+  <SHA1>4dcc5f5780bddff8f1f523cf5547cfa50c7be433</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtpositioning.win64_msvc2022_64</Name>
+  <DisplayName>Qt Positioning for MSVC 2022 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtpositioning, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_msvc2022_64</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtpositioning-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="1019550" OS="Any" UncompressedSize="7861095"/>
+  <SHA1>7db8a4540bca5946ce5aa5e9613b05a1350f6c6c</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtwebchannel</Name>
+  <DisplayName>Qt WebChannel</DisplayName>
+  <Description>Qt WebChannel enables peer-to-peer communication between a server (QML/C++ application) and a client (HTML/JavaScript or QML application). It is supported out of the box by Qt WebEngine. In addition it can work on all browsers that support WebSockets, enabling Qt WebChannel clients to run in any JavaScript environment (including QML). This requires the implementation of a custom transport based on Qt WebSockets.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Default>false</Default>
+  <SortingPriority/>
+  <Dependencies>qt.qt6.680.doc.qtwebchannel, qt.qt6.680.examples.qtwebchannel</Dependencies>
+  <AutoDependOn/>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>9b1bf9ad381bd8a7b678470637e3850d7a4a65be</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtwebchannel.win64_mingw</Name>
+  <DisplayName>Qt WebChannel for MinGW 13.1.0 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtwebchannel, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtwebchannel-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="135250" OS="Any" UncompressedSize="657093"/>
+  <SHA1>bcd816f2843c31f643c589ae6812a8d00d508629</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.addons.qtwebchannel.win64_msvc2022_64</Name>
+  <DisplayName>Qt WebChannel for MSVC 2022 64-bit</DisplayName>
+  <Description/>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.addons.qtwebchannel, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_msvc2022_64</Dependencies>
+  <Virtual>true</Virtual>
+  <Script>installscript.qs</Script>
+  <SortingPriority/>
+  <DownloadableArchives>qtwebchannel-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="283968" OS="Any" UncompressedSize="1865356"/>
+  <SHA1>2ed7187a531e9d5233eafa5f3589bd1870fc7615</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.debug_info</Name>
+  <DisplayName>Qt Debug Information Files</DisplayName>
+  <Description>Qt 6.8.0 debug information files. Requires selection of target binary like gcc or MSVC.</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Default>false</Default>
+  <Script>installscript.qs</Script>
+  <AutoDependOn/>
+  <SortingPriority>2</SortingPriority>
+  <DownloadableArchives/>
+  <UpdateFile CompressedSize="0" OS="Any" UncompressedSize="0"/>
+  <SHA1>7cfe9bdd99e2b9c73c96d4bade569baa554550fc</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.debug_info.win64_mingw</Name>
+  <DisplayName>Desktop MinGW 13.1.0 64-bit debug information files</DisplayName>
+  <Description>Qt 6.8.0 debug information files for Desktop MinGW 8.1.0 64-bit</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.debug_info, qt.qt6.680.win64_mingw</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_mingw</Dependencies>
+  <Virtual>true</Virtual>
+  <SortingPriority>2</SortingPriority>
+  <DownloadableArchives>qtbase-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64-debug-symbols.7z, qtsvg-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64-debug-symbols.7z, qtdeclarative-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64-debug-symbols.7z, qttools-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64-debug-symbols.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="926788933" OS="Any" UncompressedSize="5975974757"/>
+  <SHA1>42e045ead3f3f6998bc139a9ff6ca9e34873567d</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.debug_info.win64_msvc2022_64</Name>
+  <DisplayName>Desktop MSVC 2022 64-bit debug information files</DisplayName>
+  <Description>Qt 6.8.0 debug information files for Desktop MSVC 2022 64-bit</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <AutoDependOn>qt.qt6.680.debug_info, qt.qt6.680.win64_msvc2022_64</AutoDependOn>
+  <Dependencies>qt.qt6.680.win64_msvc2022_64</Dependencies>
+  <Virtual>true</Virtual>
+  <SortingPriority>2</SortingPriority>
+  <DownloadableArchives>qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64-debug-symbols.7z, qtsvg-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64-debug-symbols.7z, qtdeclarative-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64-debug-symbols.7z, qttools-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64-debug-symbols.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="501506548" OS="Any" UncompressedSize="3395842208"/>
+  <SHA1>848cd6b03f9a0b43a78b9fe852a2af74940591cf</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.win64_llvm_mingw</Name>
+  <DisplayName>LLVM-MinGW 17.0.6 64-bit</DisplayName>
+  <Description>Qt 6.8.0 Prebuilt Components for LLVM-MinGW 17.0.6 64-bit with clang compiler</Description>
+  <Version>6.8.0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Dependencies>qt.tools.qtcreator, qt.tools.win64_llvm_mingw1706, qt.qt6.680.doc, qt.qt6.680.examples</Dependencies>
+  <AutoDependOn/>
+  <Default>false</Default>
+  <Script>installscript.qs</Script>
+  <SortingPriority>590</SortingPriority>
+  <DownloadableArchives>qtbase-Windows-Windows_11_23H2-Clang-Windows-Windows_11_23H2-X86_64.7z, qtsvg-Windows-Windows_11_23H2-Clang-Windows-Windows_11_23H2-X86_64.7z, qtdeclarative-Windows-Windows_11_23H2-Clang-Windows-Windows_11_23H2-X86_64.7z, qttools-Windows-Windows_11_23H2-Clang-Windows-Windows_11_23H2-X86_64.7z, qttranslations-Windows-Windows_11_23H2-Clang-Windows-Windows_11_23H2-X86_64.7z, llvm-mingw-20231128-ucrt-x86_64-runtime.7z, d3dcompiler_47-x64.7z, opengl32sw-64-mesa_11_2_2-signed_sha256.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="94856771" OS="Any" UncompressedSize="652742365"/>
+  <SHA1>eca334608206c1e338ffc01fa866b5521d2e6777</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.win64_mingw</Name>
+  <DisplayName>MinGW 13.1.0 64-bit</DisplayName>
+  <Description>Qt 6.8.0 Prebuilt Components for MinGW 13.1.0 64-bit</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Dependencies>qt.tools.qtcreator, qt.tools.win64_mingw1310, qt.qt6.680.doc, qt.qt6.680.examples</Dependencies>
+  <AutoDependOn/>
+  <Default>false</Default>
+  <Script>installscript.qs</Script>
+  <SortingPriority>590</SortingPriority>
+  <DownloadableArchives>qtbase-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z, qtsvg-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z, qtdeclarative-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z, qttools-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z, qttranslations-Windows-Windows_10_22H2-Mingw-Windows-Windows_10_22H2-X86_64.7z, MinGW-w64-x86_64-13.1.0-release-posix-seh-msvcrt-rt_v11-rev1-runtime.7z, d3dcompiler_47-x64.7z, opengl32sw-64-mesa_11_2_2-signed_sha256.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="155383818" OS="Any" UncompressedSize="1135245248"/>
+  <SHA1>209f6789d582158e2030e4e8460869d6a3b5aa44</SHA1>
+ </PackageUpdate>
+ <PackageUpdate>
+  <Name>qt.qt6.680.win64_msvc2022_64</Name>
+  <DisplayName>MSVC 2022 64-bit</DisplayName>
+  <Description>Qt 6.8.0 Prebuilt Components for MSVC 2022 64-bit</Description>
+  <Version>6.8.0-0-202410030750</Version>
+  <ReleaseDate>2024-10-03</ReleaseDate>
+  <Dependencies>qt.tools.qtcreator, qt.qt6.680.doc, qt.qt6.680.examples</Dependencies>
+  <AutoDependOn/>
+  <Default>false</Default>
+  <Script>installscript.qs</Script>
+  <SortingPriority>590</SortingPriority>
+  <DownloadableArchives>qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z, qtsvg-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z, qtdeclarative-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z, qttools-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z, qttranslations-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z, d3dcompiler_47-x64.7z, opengl32sw-64-mesa_11_2_2-signed_sha256.7z</DownloadableArchives>
+  <UpdateFile CompressedSize="219603669" OS="Any" UncompressedSize="2027722427"/>
+  <SHA1>3e34e5d9f475913b9283abcab6acb268e1fa06cd</SHA1>
+ </PackageUpdate>
+</Updates>

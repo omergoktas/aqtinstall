@@ -209,7 +209,7 @@ def test_setup_logging_writes_the_log_file_where_asked(monkeypatch, tmp_path):
 
 
 def mocked_iter_content(chunk_size):
-    with open(os.path.join(os.path.dirname(__file__), "data", "windows-5150-update.xml"), "rb") as f:
+    with open(os.path.join(os.path.dirname(__file__), "data", "windows-680-update.xml"), "rb") as f:
         data = f.read(chunk_size)
         while len(data) > 0:
             yield data
@@ -227,7 +227,7 @@ def mocked_requests_get(*args, **kwargs):
 def test_helper_downloadBinary_md5(tmp_path, monkeypatch):
     monkeypatch.setattr(requests.Session, "get", mocked_requests_get)
 
-    expected = binascii.unhexlify("1d41a93e4a585bb01e4518d4af431933")
+    expected = binascii.unhexlify("753fddbed27689a5f665f1b9835f08ea")
     out = tmp_path.joinpath("text.xml")
     helper.downloadBinaryFile("http://example.com/test.xml", out, "md5", expected, 60)
 
@@ -235,7 +235,7 @@ def test_helper_downloadBinary_md5(tmp_path, monkeypatch):
 def test_helper_downloadBinary_sha256(tmp_path, monkeypatch):
     monkeypatch.setattr(requests.Session, "get", mocked_requests_get)
 
-    expected = binascii.unhexlify("07b3ef4606b712923a14816b1cfe9649687e617d030fc50f948920d784c0b1cd")
+    expected = binascii.unhexlify("fb848981da2ecca90b909d62255fd2c63b4fb40ed130e82c99358be046f5bd90")
     out = tmp_path.joinpath("text.xml")
     timeout = (Settings.connection_timeout, Settings.response_timeout)
     helper.downloadBinaryFile("http://example.com/test.xml", out, "sha256", expected, timeout)
@@ -254,7 +254,7 @@ def test_helper_downloadBinary_connection_err(tmp_path, monkeypatch, mock_except
 
     monkeypatch.setattr(requests.Session, "get", _mock_get_conn_error)
 
-    expected = binascii.unhexlify("1d41a93e4a585bb01e4518d4af431933")
+    expected = binascii.unhexlify("753fddbed27689a5f665f1b9835f08ea")
     out = tmp_path.joinpath("text.xml")
     with pytest.raises(ArchiveConnectionError) as e:
         helper.downloadBinaryFile("http://example.com/test.xml", out, "md5", expected, 60)
@@ -265,7 +265,7 @@ def test_helper_downloadBinary_connection_err(tmp_path, monkeypatch, mock_except
 def test_helper_downloadBinary_wrong_checksum(tmp_path, monkeypatch):
     monkeypatch.setattr(requests.Session, "get", mocked_requests_get)
 
-    actual_hash = binascii.unhexlify("1d41a93e4a585bb01e4518d4af431933")
+    actual_hash = binascii.unhexlify("753fddbed27689a5f665f1b9835f08ea")
     wrong_hash = binascii.unhexlify("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     out = tmp_path.joinpath("test.xml")
     url = "http://example.com/test.xml"
@@ -291,7 +291,7 @@ def test_helper_downloadBinary_error_page(tmp_path, monkeypatch):
 
     monkeypatch.setattr(requests.Session, "get", mock_requests_get)
 
-    expected = binascii.unhexlify("1d41a93e4a585bb01e4518d4af431933")
+    expected = binascii.unhexlify("753fddbed27689a5f665f1b9835f08ea")
     out = tmp_path.joinpath("text.xml")
     with pytest.raises(ArchiveConnectionError) as e:
         helper.downloadBinaryFile("http://example.com/test.xml", out, "md5", expected, 60)
@@ -781,7 +781,7 @@ def test_helper_downloadBinary_response_error_undefined(tmp_path, monkeypatch):
 
     monkeypatch.setattr(requests.Session, "get", mock_requests_get)
 
-    expected = binascii.unhexlify("1d41a93e4a585bb01e4518d4af431933")
+    expected = binascii.unhexlify("753fddbed27689a5f665f1b9835f08ea")
     out = tmp_path.joinpath("text.xml")
     with pytest.raises(ArchiveDownloadError) as e:
         helper.downloadBinaryFile("http://example.com/test.xml", out, "md5", expected, 60)

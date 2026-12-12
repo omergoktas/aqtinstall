@@ -26,6 +26,7 @@
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 import itertools
+import os
 import posixpath
 import re
 import secrets as random
@@ -140,6 +141,22 @@ class Version(SemanticVersion):
             patch=int(patch) if patch else 0,
             build=(build,) if build else None,
         )
+
+
+# The oldest Qt this program installs: the first whose builds lie one folder each under the
+# version's folder in Qt's repository, with the extensions beside them
+OLDEST_QT = Version("6.8.0")
+# The folders the desktop builds of macOS and of Windows with MSVC are installed into
+MAC_DESKTOP_ARCH_DIR = "macos"
+WIN_MSVC_DESKTOP_ARCH_DIR = "msvc2022_64"
+# The extensions, each with the first Qt release that versions it apart from Qt
+KNOWN_EXTENSIONS: Dict[str, Version] = {"qtwebengine": Version("6.12.0"), "qtpdf": Version("6.12.0")}
+
+
+def require_supported_qt(version: Version) -> None:
+    """Stops with a clear message for a Qt older than the oldest this program installs."""
+    if version < OLDEST_QT:
+        raise CliInputError(f"This aqt installs Qt {OLDEST_QT} and newer; Qt {version} is older than that.")
 
 
 class Versions:
@@ -257,6 +274,8 @@ class ArchiveId:
         "linux_arm64": ["desktop"],
         "all_os": ["wasm", "android"],
     }
+    # The target of a version's documentation, which Qt's repository keeps once for every host
+    DOC_TARGET = "qt"
     EXTENSIONS_REQUIRED_ANDROID_QT6 = {"x86_64", "x86", "armv7", "arm64_v8a"}
     EXTENSIONS_IOS_QT6_12 = {"device", "simulator_arm64", "simulator_x86_64"}
     EXTENSIONS_WIN_X64_QT6_11 = {"llvm_mingw", "mingw", "msvc2022_64", "msvc2022_arm64_cross_compiled"}
@@ -266,7 +285,8 @@ class ArchiveId:
             raise ValueError("Category '{}' is invalid".format(category))
         if host not in ArchiveId.HOSTS:
             raise ValueError("Host '{}' is invalid".format(host))
-        if target not in ArchiveId.TARGETS_FOR_HOST[host]:
+        is_documentation = host == "all_os" and target == ArchiveId.DOC_TARGET
+        if target not in ArchiveId.TARGETS_FOR_HOST[host] and not is_documentation:
             raise ValueError("Target '{}' is invalid".format(target))
         self.category: str = category
         self.host: str = host
@@ -276,7 +296,8 @@ class ArchiveId:
         return False
 
     def to_os_arch(self) -> str:
-        if self.host == "all_os":
+        # Qt's repository keeps every Android build once, for all hosts, whichever host is named
+        if self.host == "all_os" or self.target == "android":
             return "all_os"
         return "{os}{arch}".format(
             os=self.host,
@@ -289,7 +310,9 @@ class ArchiveId:
 
     def to_extension_folder(self, module: str, version: Version, version_str: str, arch: str) -> str:
         extarch = arch
-        if self.host == "windows":
+        if arch.startswith("android"):
+            extarch = "qt{}_{}_{}".format(version.major, version_str, arch.replace("android_", "", 1))
+        elif self.host == "windows":
             extarch = arch.replace("win64_", "", 1).replace("_cross_compiled", "", 1)
         elif self.host == "windows_arm64":
             extarch = arch.replace("win64_", "", 1)
@@ -297,9 +320,6 @@ class ArchiveId:
             extarch = "x86_64"
         elif self.host == "linux_arm64":
             extarch = "arm64"
-        elif self.host == "all_os":
-            if arch.startswith("android"):
-                extarch = "qt{}_{}_{}".format(version.major, version_str, arch.replace("android_", "", 1))
 
         return "online/qtsdkrepository/{osarch}/extensions/{ext}/{ver}/{extarch}/".format(
             osarch=self.to_os_arch(),
@@ -322,26 +342,21 @@ class ArchiveId:
     def to_folder(self, version: Version, qt_version_no_dots: str, extension: Optional[str] = None) -> str:
         folderForVersion = f"{self.category}{version.major}_{qt_version_no_dots}"
         folderForVersionAndExtension = f"{folderForVersion}_{extension}" if extension else folderForVersion
-        if version < Version("6.8.0"):
+        if self.target == ArchiveId.DOC_TARGET:
+            # The documentation lies beside the builds' folders, not in a folder of the version
             return folderForVersionAndExtension
-        else:
-            return f"{folderForVersion}/{folderForVersionAndExtension}"
+        return f"{folderForVersion}/{folderForVersionAndExtension}"
 
     def all_extensions(self, version: Version) -> List[str]:
+        if self.target == "android":
+            return sorted(ArchiveId.EXTENSIONS_REQUIRED_ANDROID_QT6)
+        if self.target == "wasm":
+            return ["wasm_singlethread", "wasm_multithread"]
         if self.target == "ios" and version >= Version("6.12.0"):
             return sorted(ArchiveId.EXTENSIONS_IOS_QT6_12)
         if self.host == "windows" and version >= Version("6.11.0"):
-            return list(ArchiveId.EXTENSIONS_WIN_X64_QT6_11)
-        if self.target == "desktop" and QtRepoProperty.is_in_wasm_range(self.host, version):
-            return ["", "wasm"]
-        elif self.target == "desktop" and QtRepoProperty.is_in_wasm_range_special_65x_66x(self.host, version):
-            return ["", "wasm_singlethread", "wasm_multithread"]
-        elif self.target == "wasm" and QtRepoProperty.is_in_wasm_threaded_range(version):
-            return ["wasm_singlethread", "wasm_multithread"]
-        elif self.target == "android" and version >= Version("6.0.0"):
-            return list(ArchiveId.EXTENSIONS_REQUIRED_ANDROID_QT6)
-        else:
-            return [""]
+            return sorted(ArchiveId.EXTENSIONS_WIN_X64_QT6_11)
+        return [""]
 
     def __str__(self) -> str:
         return "{cat}/{host}/{target}".format(
@@ -442,7 +457,7 @@ class QtRepoProperty:
 
     @staticmethod
     def dir_for_version(ver: Version) -> str:
-        return "5.9" if ver == Version("5.9.0") else f"{ver.major}.{ver.minor}.{ver.patch}"
+        return f"{ver.major}.{ver.minor}.{ver.patch}"
 
     @staticmethod
     def get_arch_dir_name(host: str, arch: str, version: Version) -> str:
@@ -454,16 +469,14 @@ class QtRepoProperty:
             return arch[6:] + "_64"
         elif arch.startswith("win64_llvm"):
             return "llvm-" + arch[11:] + "_64"
-        elif arch.startswith("win32_mingw"):
-            return arch[6:] + "_32"
         elif arch.startswith("win"):
             if arch.endswith("_cross_compiled"):
                 return arch[6:-15]
             else:
                 return arch[6:]
         elif host == "mac" and arch == "clang_64":
-            return QtRepoProperty.default_mac_desktop_arch_dir(version)
-        elif host == "linux" and arch in ("gcc_64", "linux_gcc_64"):
+            return MAC_DESKTOP_ARCH_DIR
+        elif host == "linux" and arch == "linux_gcc_64":
             return "gcc_64"
         elif host == "linux_arm64" and arch == "linux_gcc_arm64":
             return "gcc_arm64"
@@ -471,41 +484,36 @@ class QtRepoProperty:
             return arch
 
     @staticmethod
-    def get_host_and_arch(target: str, dir_name: str, version: Version, own_host: str) -> Optional[Tuple[str, str]]:
+    def get_host_and_arch(target: str, dir_name: str, version: Version) -> Optional[Tuple[str, str]]:
         """
         Returns the host and the architecture that Qt's repository names a build by, for the folder
         the build is installed into: ("linux_arm64", "linux_gcc_arm64") for gcc_arm64, for example.
         This is the inverse of get_arch_dir_name(). It returns None for a folder that no build of the
         target and version is installed into.
-
-        own_host, which is linux, mac or windows, is the host of a build that the repository keeps a
-        copy of under each host, as it did with Android before Qt 6.7 and with WASM for the desktop.
         """
         host: Optional[str] = None
         arch = dir_name
         if target == "desktop":
-            msvc = re.fullmatch(r"msvc\d{4}(?P<bits>_64|_arm64|)", dir_name)
-            mingw = re.fullmatch(r"(?P<llvm>llvm-)?(?P<mingw>mingw\d*)_(?P<bits>32|64)", dir_name)
+            msvc = re.fullmatch(r"msvc\d{4}(?P<bits>_64|_arm64)", dir_name)
+            mingw = re.fullmatch(r"(?P<llvm>llvm-)?(?P<mingw>mingw\d*)_64", dir_name)
             if dir_name == "gcc_64":
-                host, arch = "linux", ("linux_gcc_64" if version >= Version("6.7.0") else "gcc_64")
+                host, arch = "linux", "linux_gcc_64"
             elif dir_name == "gcc_arm64":
                 host, arch = "linux_arm64", "linux_gcc_arm64"
-            elif dir_name in ("macos", "clang_64"):
+            elif dir_name == MAC_DESKTOP_ARCH_DIR:
                 host, arch = "mac", "clang_64"
             elif mingw and mingw.group("llvm"):
-                host, arch = "windows", f"win{mingw.group('bits')}_llvm_{mingw.group('mingw')}"
+                host, arch = "windows", f"win64_llvm_{mingw.group('mingw')}"
             elif mingw:
-                host, arch = "windows", f"win{mingw.group('bits')}_{mingw.group('mingw')}"
+                host, arch = "windows", f"win64_{mingw.group('mingw')}"
             elif msvc and msvc.group("bits") == "_arm64":
-                # Qt 6.8 moved the ARM64 build to a host of its own, and keeps a build cross compiled
-                # on an x64 machine in the same folder, under the windows host
-                host, arch = ("windows_arm64" if version >= Version("6.8.0") else "windows"), f"win64_{dir_name}"
+                # The ARM64 build has a host of its own; the windows host keeps a build cross
+                # compiled on an x64 machine, which is installed into the same folder
+                host, arch = "windows_arm64", f"win64_{dir_name}"
             elif msvc:
-                host, arch = "windows", f"win{'64' if msvc.group('bits') else '32'}_{dir_name}"
-            elif dir_name.startswith("wasm_"):
-                host = own_host
-        elif target == "android" and (dir_name == "android" or dir_name.startswith("android_")):
-            host = "all_os" if version >= Version("6.7.0") else own_host
+                host, arch = "windows", f"win64_{dir_name}"
+        elif target == "android" and dir_name.startswith("android_"):
+            host = "all_os"
         elif target == "ios" and (dir_name == "ios" or dir_name.startswith("ios_")):
             host = "mac"
         elif target == "wasm" and dir_name.startswith("wasm_"):
@@ -517,29 +525,21 @@ class QtRepoProperty:
         return host, arch
 
     @staticmethod
+    def doc_extension() -> str:
+        """The end of the name of the folder that holds a version's documentation. Qt's repository
+        keeps the documentation with the sources, once with Windows' line endings and once with
+        Unix's, as Qt's own installer takes them."""
+        return "windows_line_endings_src" if os.linesep == "\r\n" else "unix_line_endings_src"
+
+    @staticmethod
     def default_linux_desktop_arch_dir() -> Tuple[str, str]:
         return ("gcc_64", "gcc_arm64")
 
     @staticmethod
-    def default_win_msvc_desktop_arch_dir(_version: Version) -> str:
-        if _version >= Version("6.8.0"):
-            return "msvc2022_64"
-        else:
-            return "msvc2019_64"
-
-    @staticmethod
-    def default_mac_desktop_arch_dir(version: Version) -> str:
-        return "macos" if version in SimpleSpec(">=6.1.2") else "clang_64"
-
-    @staticmethod
     def extension_for_arch(architecture: str, version: Version) -> str:
-        if architecture == "wasm_32":
-            return "wasm"
-        elif architecture == "wasm_singlethread":
-            return "wasm_singlethread"
-        elif architecture == "wasm_multithread":
-            return "wasm_multithread"
-        elif architecture.startswith("android_") and version >= Version("6.0.0"):
+        if architecture in ("wasm_singlethread", "wasm_multithread"):
+            return architecture
+        elif architecture.startswith("android_"):
             ext = architecture[len("android_") :]
             if ext in ArchiveId.EXTENSIONS_REQUIRED_ANDROID_QT6:
                 return ext
@@ -552,26 +552,6 @@ class QtRepoProperty:
             if ext in ArchiveId.EXTENSIONS_WIN_X64_QT6_11:
                 return ext
         return ""
-
-    # Legacy folder structure - all arches in one folder
-    ANDROID_SHARED_FOLDER_VER = Version("5.15.2")
-    # Modern folder structure - separate folder for each arch
-    ANDROID_SPLIT_FOLDER_VER = Version("6.0.0")
-
-    @staticmethod
-    def possible_extensions_for_arch(arch: str) -> List[str]:
-        """Assumes no knowledge of the Qt version"""
-
-        ext_legacy, ext_modern = [
-            QtRepoProperty.extension_for_arch(arch, version)
-            for version in (
-                QtRepoProperty.ANDROID_SHARED_FOLDER_VER,
-                QtRepoProperty.ANDROID_SPLIT_FOLDER_VER,
-            )
-        ]
-        if ext_legacy == ext_modern:
-            return [ext_legacy]
-        return [ext_legacy, ext_modern]
 
     # Architecture, as reported in Updates.xml
     MINGW_ARCH_PATTERN = re.compile(r"^win(?P<bits>\d+)_mingw(?P<version>\d+)?$")
@@ -621,7 +601,7 @@ class QtRepoProperty:
         """
         installed_qt_version_dir = base_path / QtRepoProperty.dir_for_version(version)
         if host == "mac":
-            arch_path = installed_qt_version_dir / QtRepoProperty.default_mac_desktop_arch_dir(version)
+            arch_path = installed_qt_version_dir / MAC_DESKTOP_ARCH_DIR
             return arch_path if (arch_path / "bin/qmake").is_file() else None
         elif host == "linux":
             for arch_dir in QtRepoProperty.default_linux_desktop_arch_dir():
@@ -630,7 +610,7 @@ class QtRepoProperty:
                     return arch_path
             return None
         elif host == "windows" and is_msvc:
-            arch_path = installed_qt_version_dir / QtRepoProperty.default_win_msvc_desktop_arch_dir(version)
+            arch_path = installed_qt_version_dir / WIN_MSVC_DESKTOP_ARCH_DIR
             return arch_path if (arch_path / "bin/qmake.exe").is_file() else None
 
         def contains_qmake_exe(arch_path: Path) -> bool:
@@ -642,29 +622,6 @@ class QtRepoProperty:
         selected_dir = QtRepoProperty.select_default_mingw(arch_dirs, is_dir=True)
         return installed_qt_version_dir / selected_dir if selected_dir else None
 
-    @staticmethod
-    def is_in_wasm_range(host: str, version: Version) -> bool:
-        return (
-            version in SimpleSpec(">=6.2.0,<6.5.0")
-            or (host == "linux" and version in SimpleSpec(">=5.13,<6"))
-            or version in SimpleSpec(">=5.13.1,<6")
-        )
-
-    @staticmethod
-    def is_in_wasm_range_special_65x_66x(host: str, version: Version) -> bool:
-        return version in SimpleSpec(">=6.5.0,<6.7.0")
-
-    @staticmethod
-    def is_in_wasm_threaded_range(version: Version) -> bool:
-        return version in SimpleSpec(">=6.5.0")
-
-    @staticmethod
-    def known_extensions(version: Version) -> Dict[str, Optional[Version]]:
-        """Map extensions to the first Qt release requiring independent versioning, or None."""
-        if version >= Version("6.8.0"):
-            return {"qtwebengine": Version("6.12.0"), "qtpdf": Version("6.12.0")}
-        return {}
-
 
 class MetadataFactory:
     """Retrieve metadata of Qt variations, versions, and descriptions from Qt site."""
@@ -672,6 +629,7 @@ class MetadataFactory:
     Metadata = Union[List[str], Versions, ModuleData]
     Action = Callable[[], Metadata]
     ModulesQuery = NamedTuple("ModulesQuery", [("version_str", str), ("arch", str)])
+    DocQuery = NamedTuple("DocQuery", [("version", Version), ("is_modules_query", bool)])
 
     def __init__(
         self,
@@ -683,6 +641,7 @@ class MetadataFactory:
         modules_query: Optional[ModulesQuery] = None,
         architectures_ver: Optional[str] = None,
         archives_query: Optional[List[str]] = None,
+        doc_query: Optional[DocQuery] = None,
         is_long_listing: bool = False,
     ):
         """
@@ -695,6 +654,8 @@ class MetadataFactory:
         :param modules_query:       [Version of Qt, architecture] for which to list modules
         :param architectures_ver:   Version of Qt for which to list architectures
         :param archives_query:      [Qt_Version, architecture, *module_names]: used to print list of archives
+        :param doc_query:           The Qt version whose documentation archives, or modules with
+                                    documentation, to list
         :param is_long_listing:     If true, long listing is used for module output
         """
         self.logger = getLogger("aqt.metadata")
@@ -704,7 +665,7 @@ class MetadataFactory:
 
         if is_latest_version:
             self.request_type = "latest version"
-            self._action: MetadataFactory.Action = lambda: Versions(self.fetch_latest_version(ext=""))
+            self._action: MetadataFactory.Action = lambda: Versions(self.fetch_latest_version())
         elif modules_query is not None:
             version, arch = modules_query.version_str, modules_query.arch
             if is_long_listing:
@@ -723,6 +684,14 @@ class MetadataFactory:
             self.request_type = "archives for modules" if len(archives_query) > 2 else "archives for qt"
             version, arch, modules = archives_query[0], archives_query[1], archives_query[2:]
             self._action = lambda: self.fetch_archives(self._to_version(version, arch), arch, modules)
+        elif doc_query is not None:
+            doc_version = doc_query.version
+            if doc_query.is_modules_query:
+                self.request_type = "modules for doc"
+                self._action = lambda: self.fetch_doc_modules(doc_version)
+            else:
+                self.request_type = "archives for doc"
+                self._action = lambda: self.fetch_archives(doc_version, "doc", [], QtRepoProperty.doc_extension())
         else:
             self.request_type = "versions"
             self._action = self.fetch_versions
@@ -758,16 +727,13 @@ class MetadataFactory:
 
         return arches
 
-    def fetch_versions(self, extension: str = "") -> Versions:
-        def match_any_ext(ver: Version) -> bool:
-            return (
-                self.archive_id.host == "all_os"
-                and self.archive_id.target in ArchiveId.TARGETS_FOR_HOST["all_os"]
-                and ver >= Version("6.7.0")
-            )
+    def fetch_versions(self) -> Versions:
+        """The versions of Qt the repository has for the host and the target, from the oldest this
+        program installs on. A version's folder there has no extension in its name: the folders
+        of its builds, which have one, lie inside it."""
 
         def filter_by(ver: Version, ext: str) -> bool:
-            return (self.spec is None or ver in self.spec) and (ext == extension or match_any_ext(ver))
+            return ver >= OLDEST_QT and (self.spec is None or ver in self.spec) and ext == ""
 
         versions_extensions = self.get_versions_extensions(
             self.fetch_http(self.archive_id.to_url(), False), self.archive_id.category
@@ -777,16 +743,12 @@ class MetadataFactory:
 
         return Versions(grouped)
 
-    def fetch_latest_version(self, ext: str) -> Optional[Version]:
-        return self.fetch_versions(ext).latest()
-
-    def fetch_extensions(self) -> List[str]:
-        html_doc = self.fetch_http(self.archive_id.to_extension_url(), False)
-        return list(self.iterate_folders(html_doc, self.base_url))
+    def fetch_latest_version(self) -> Optional[Version]:
+        return self.fetch_versions().latest()
 
     def _to_version(self, qt_ver: str, arch: Optional[str]) -> Version:
         """
-        Turns a string in the form of `5.X.Y | latest` into a semantic version.
+        Turns a string in the form of `6.X.Y | latest` into a semantic version.
         If the string does not fit either of these forms, CliInputError will be raised.
         If qt_ver == latest, and no versions exist corresponding to the filters specified,
         then CliInputError will be raised.
@@ -797,8 +759,7 @@ class MetadataFactory:
         """
         assert qt_ver
         if qt_ver == "latest":
-            ext = QtRepoProperty.extension_for_arch(arch, QtRepoProperty.ANDROID_SPLIT_FOLDER_VER) if arch else ""
-            latest_version = self.fetch_latest_version(ext)
+            latest_version = self.fetch_latest_version()
             if not latest_version:
                 msg = "There is no latest version of Qt with the criteria '{}'".format(self.describe_filters())
                 raise CliInputError(msg)
@@ -807,6 +768,7 @@ class MetadataFactory:
             version = Version(qt_ver)
         except ValueError as e:
             raise CliInputError(e) from e
+        require_supported_qt(version)
         return version
 
     def fetch_http(self, rest_of_url: str, is_check_hash: bool = True) -> str:
@@ -860,35 +822,13 @@ class MetadataFactory:
     def get_versions_extensions(self, html_doc: str, category: str) -> Iterator[Tuple[Optional[Version], str]]:
         def folder_to_version_extension(folder: str) -> Tuple[Optional[Version], str]:
 
-            ext = ""
-            ver = ""
-
-            # Special case for Qt6.7 unique format
-            if folder.startswith("qt6_7_"):
-                # Split the input into version and extension parts
-                # For qt6_7_3_arm64_v8a, we want to extract "6_7_3" and "arm64_v8a"
-                # Should not be more than qt6_7_3_backup (extension should not have _, but you know...)
-
-                # Remove the "qt" prefix first
-                remainder = folder[2:]
-
-                # Split the first 3 parts for the version (6_7_3)
-                version_parts = remainder.split("_", 3)[:3]
-                ver = "_".join(version_parts)
-
-                # Everything after version is the extension
-                if len(remainder.split("_", 3)) > 3:
-                    ext = remainder.split("_", 3)[3]
-                else:
-                    ext = ""
-            else:
-                components = folder.split("_", maxsplit=2)
-                ext = "" if len(components) < 3 else components[2]
-                ver = "" if len(components) < 2 else components[1]
-            return (
-                get_semantic_version(qt_ver=ver, is_preview="preview" in ext),
-                ext,
-            )
+            components = folder.split("_", maxsplit=2)
+            ext = "" if len(components) < 3 else components[2]
+            ver = "" if len(components) < 2 else components[1]
+            try:
+                return get_semantic_version(qt_ver=ver, is_preview="preview" in ext), ext
+            except ValueError:
+                return None, ext  # A folder that is not named after a version of Qt
 
         return map(
             folder_to_version_extension,
@@ -907,12 +847,7 @@ class MetadataFactory:
 
     def _get_qt_version_str(self, version: Version) -> str:
         """Returns a Qt version, without dots, that works in the Qt repo urls and Updates.xml files"""
-        # NOTE: The url at `<base>/<host>/<target>/qt5_590/` does not exist; the real one is `qt5_59`
-        patch = (
-            ""
-            if version.prerelease or self.archive_id.is_preview() or version in SimpleSpec("5.9.0")
-            else str(version.patch)
-        )
+        patch = "" if version.prerelease or self.archive_id.is_preview() else str(version.patch)
         return f"{version.major}{version.minor}{patch}"
 
     def _fetch_module_metadata(self, folder: str, predicate: Optional[Callable[[Element], bool]] = None):
@@ -946,11 +881,11 @@ class MetadataFactory:
         """Collect unversioned and independently versioned extensions for module listings."""
         qt_ver_str = self._get_qt_version_str(version)
         modules: Dict[str, Dict[str, str]] = {}
-        for ext, versioned_since in QtRepoProperty.known_extensions(version).items():
+        for ext, versioned_since in KNOWN_EXTENSIONS.items():
             folder = self.archive_id.to_extension_folder(ext, version, qt_ver_str, arch)
             root, arch_folder = folder.rstrip("/").rsplit("/", 1)
             candidates = []
-            if versioned_since is not None and version >= versioned_since:
+            if version >= versioned_since:
                 try:
                     for ext_version, version_folder in self.fetch_extension_versions(version, ext).items():
                         candidates.append(
@@ -974,7 +909,7 @@ class MetadataFactory:
         """Returns list of modules"""
         extension = QtRepoProperty.extension_for_arch(arch, version)
         qt_ver_str = self._get_qt_version_str(version)
-        # Example: re.compile(r"^(preview\.)?qt\.(qt5\.)?590\.(.+)$")
+        # Example: re.compile(r"^(preview\.)?qt\.(qt6\.)?6121\.(.+)$")
         pattern = re.compile(r"^(preview\.)?qt\.(qt" + str(version.major) + r"\.)?" + qt_ver_str + r"\.(.+)$")
         modules_meta = self._fetch_module_metadata(self.archive_id.to_folder(version, qt_ver_str, extension))
 
@@ -1010,7 +945,7 @@ class MetadataFactory:
         """Returns long listing of modules"""
         extension = QtRepoProperty.extension_for_arch(arch, version)
         qt_ver_str = self._get_qt_version_str(version)
-        # Example: re.compile(r"^(preview\.)?qt\.(qt5\.)?590(\.addons)?\.(?P<module>[^.]+)\.gcc_64$")
+        # Example: re.compile(r"^(preview\.)?qt\.(qt6\.)?680(\.addons)?\.(?P<module>[^.]+)\.linux_gcc_64$")
         #          qt.qt6.680.addons.qtwebsockets.win64_msvc2022_64
         #          qt.qt6.680.debug_info.win64_msvc2022_64
         pattern = re.compile(
@@ -1038,8 +973,18 @@ class MetadataFactory:
         m.update(self._fetch_listing_extensions(version, arch))
         return ModuleData(m)
 
-    def fetch_archives(self, version: Version, arch: str, modules: List[str]) -> List[str]:
-        extension = QtRepoProperty.extension_for_arch(arch, version)
+    def fetch_doc_modules(self, version: Version) -> List[str]:
+        """Returns the add-on modules that have documentation of their own for a Qt version."""
+        assert self.archive_id.target == ArchiveId.DOC_TARGET, "The documentation has a target of its own"
+        qt_ver_str = self._get_qt_version_str(version)
+        folder = self.archive_id.to_folder(version, qt_ver_str, QtRepoProperty.doc_extension())
+        pattern = re.compile(r"^qt\.qt" + str(version.major) + r"\." + qt_ver_str + r"\.doc\.(.+)$")
+        matches = (pattern.match(name) for name in self._fetch_module_metadata(folder))
+        return sorted(match.group(1) for match in matches if match)
+
+    def fetch_archives(self, version: Version, arch: str, modules: List[str], extension: Optional[str] = None) -> List[str]:
+        if extension is None:
+            extension = QtRepoProperty.extension_for_arch(arch, version)
         qt_version_str = self._get_qt_version_str(version)
         nonempty = MetadataFactory._has_nonempty_downloads
 
@@ -1086,19 +1031,13 @@ class MetadataFactory:
     def fetch_default_desktop_arch(self, version: Version, is_msvc: bool = False) -> str:
         assert self.archive_id.target == "desktop", "This function is meant to fetch desktop architectures"
         if self.archive_id.host == "linux":
-            if version >= Version("6.7.0"):
-                return "linux_gcc_64"
-            else:
-                return "gcc_64"
+            return "linux_gcc_64"
         elif self.archive_id.host == "linux_arm64":
             return "linux_gcc_arm64"
         elif self.archive_id.host == "mac":
             return "clang_64"
         elif self.archive_id.host == "windows" and is_msvc:
-            if version >= Version("6.8.0"):
-                return "win64_msvc2022_64"
-            else:
-                return "win64_msvc2019_64"
+            return "win64_msvc2022_64"
         arches = [arch for arch in self.fetch_arches(version) if QtRepoProperty.MINGW_ARCH_PATTERN.match(arch)]
         selected_arch = QtRepoProperty.select_default_mingw(arches, is_dir=False)
         if not selected_arch:
@@ -1109,6 +1048,8 @@ class MetadataFactory:
 def suggested_follow_up(meta: MetadataFactory) -> List[str]:
     """Makes an informed guess at what the user got wrong, in the event of an error."""
     msg = []
+    if meta.archive_id.target == ArchiveId.DOC_TARGET:
+        return ["Please use 'aqt list-qt <host> desktop' to show versions of Qt available."]
     base_cmd = "aqt list-qt {0.host} {0.target}".format(meta.archive_id)
     versions_msg = f"Please use '{base_cmd}' to show versions of Qt available."
     arches_msg = f"Please use '{base_cmd} --arch <QT_VERSION>' to show architectures available."

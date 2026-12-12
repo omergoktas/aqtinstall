@@ -1,6 +1,16 @@
 import pytest
 
-from aqt.metadata import QtRepoProperty, Version, get_semantic_version
+from aqt.exceptions import CliInputError
+from aqt.metadata import (
+    MAC_DESKTOP_ARCH_DIR,
+    OLDEST_QT,
+    WIN_MSVC_DESKTOP_ARCH_DIR,
+    ArchiveId,
+    QtRepoProperty,
+    Version,
+    get_semantic_version,
+    require_supported_qt,
+)
 
 
 @pytest.mark.parametrize(
@@ -60,63 +70,59 @@ def test_get_semantic_version_raises_value_error():
 
 
 @pytest.mark.parametrize(
-    "target, folder, version, own_host, expected",
+    "target, folder, version, expected",
     [
         # The folders of Qt 6.12's builds
-        ("desktop", "macos", "6.12.0", "mac", ("mac", "clang_64")),
-        ("desktop", "gcc_64", "6.12.0", "linux", ("linux", "linux_gcc_64")),
-        ("desktop", "gcc_arm64", "6.12.0", "linux", ("linux_arm64", "linux_gcc_arm64")),
-        ("desktop", "msvc2022_64", "6.12.0", "windows", ("windows", "win64_msvc2022_64")),
-        ("desktop", "msvc2022_arm64", "6.12.0", "windows", ("windows_arm64", "win64_msvc2022_arm64")),
-        ("desktop", "mingw_64", "6.12.0", "windows", ("windows", "win64_mingw")),
-        ("desktop", "llvm-mingw_64", "6.12.0", "windows", ("windows", "win64_llvm_mingw")),
-        ("android", "android_arm64_v8a", "6.12.0", "mac", ("all_os", "android_arm64_v8a")),
-        ("android", "android_armv7", "6.12.0", "linux", ("all_os", "android_armv7")),
-        ("android", "android_x86_64", "6.12.0", "windows", ("all_os", "android_x86_64")),
-        ("android", "android_x86", "6.12.0", "mac", ("all_os", "android_x86")),
-        ("ios", "ios_device", "6.12.0", "mac", ("mac", "ios_device")),
-        ("ios", "ios_simulator_arm64", "6.12.0", "mac", ("mac", "ios_simulator_arm64")),
-        ("ios", "ios_simulator_x86_64", "6.12.0", "mac", ("mac", "ios_simulator_x86_64")),
-        ("wasm", "wasm_singlethread", "6.12.0", "linux", ("all_os", "wasm_singlethread")),
-        ("wasm", "wasm_multithread", "6.7.3", "mac", ("all_os", "wasm_multithread")),
-        # Older versions, whose folders or names differ
-        ("desktop", "gcc_64", "6.7.0", "linux", ("linux", "linux_gcc_64")),
-        ("desktop", "gcc_64", "6.6.3", "linux", ("linux", "gcc_64")),
-        ("desktop", "macos", "6.1.2", "mac", ("mac", "clang_64")),
-        ("desktop", "clang_64", "6.1.1", "mac", ("mac", "clang_64")),
-        ("desktop", "clang_64", "5.15.2", "mac", ("mac", "clang_64")),
-        ("desktop", "msvc2022_arm64", "6.8.0", "windows", ("windows_arm64", "win64_msvc2022_arm64")),
-        ("desktop", "msvc2019_arm64", "6.7.3", "windows", ("windows", "win64_msvc2019_arm64")),
-        ("desktop", "msvc2019_64", "6.7.3", "windows", ("windows", "win64_msvc2019_64")),
-        ("desktop", "msvc2019", "5.15.2", "windows", ("windows", "win32_msvc2019")),
-        ("desktop", "mingw81_64", "5.15.2", "windows", ("windows", "win64_mingw81")),
-        ("desktop", "mingw81_32", "5.15.2", "windows", ("windows", "win32_mingw81")),
-        ("desktop", "mingw53_32", "5.12.12", "windows", ("windows", "win32_mingw53")),
-        ("desktop", "wasm_32", "6.2.4", "linux", ("linux", "wasm_32")),
-        ("desktop", "wasm_singlethread", "6.6.3", "mac", ("mac", "wasm_singlethread")),
-        ("android", "android_armv7", "6.6.3", "linux", ("linux", "android_armv7")),
-        ("android", "android", "5.15.2", "mac", ("mac", "android")),
-        ("android", "android_x86", "5.13.2", "windows", ("windows", "android_x86")),
-        ("ios", "ios", "6.11.2", "mac", ("mac", "ios")),
-        ("ios", "ios", "5.15.2", "linux", ("mac", "ios")),
+        ("desktop", "macos", "6.12.0", ("mac", "clang_64")),
+        ("desktop", "gcc_64", "6.12.0", ("linux", "linux_gcc_64")),
+        ("desktop", "gcc_arm64", "6.12.0", ("linux_arm64", "linux_gcc_arm64")),
+        ("desktop", "msvc2022_64", "6.12.0", ("windows", "win64_msvc2022_64")),
+        ("desktop", "msvc2022_arm64", "6.12.0", ("windows_arm64", "win64_msvc2022_arm64")),
+        ("desktop", "mingw_64", "6.12.0", ("windows", "win64_mingw")),
+        ("desktop", "llvm-mingw_64", "6.12.0", ("windows", "win64_llvm_mingw")),
+        ("android", "android_arm64_v8a", "6.12.0", ("all_os", "android_arm64_v8a")),
+        ("android", "android_armv7", "6.12.0", ("all_os", "android_armv7")),
+        ("android", "android_x86_64", "6.12.0", ("all_os", "android_x86_64")),
+        ("android", "android_x86", "6.12.0", ("all_os", "android_x86")),
+        ("ios", "ios_device", "6.12.0", ("mac", "ios_device")),
+        ("ios", "ios_simulator_arm64", "6.12.0", ("mac", "ios_simulator_arm64")),
+        ("ios", "ios_simulator_x86_64", "6.12.0", ("mac", "ios_simulator_x86_64")),
+        ("wasm", "wasm_singlethread", "6.12.0", ("all_os", "wasm_singlethread")),
+        ("wasm", "wasm_multithread", "6.12.0", ("all_os", "wasm_multithread")),
+        # The folders of the oldest supported Qt, and of Qt versions whose folders differ from 6.12's
+        ("desktop", "macos", "6.8.0", ("mac", "clang_64")),
+        ("desktop", "gcc_64", "6.8.0", ("linux", "linux_gcc_64")),
+        ("desktop", "mingw_64", "6.8.0", ("windows", "win64_mingw")),
+        ("desktop", "llvm-mingw_64", "6.8.0", ("windows", "win64_llvm_mingw")),
+        ("desktop", "msvc2022_64", "6.8.0", ("windows", "win64_msvc2022_64")),
+        ("desktop", "msvc2022_arm64", "6.8.0", ("windows_arm64", "win64_msvc2022_arm64")),
+        ("android", "android_armv7", "6.8.0", ("all_os", "android_armv7")),
+        ("wasm", "wasm_multithread", "6.8.0", ("all_os", "wasm_multithread")),
+        ("ios", "ios", "6.8.0", ("mac", "ios")),
+        ("ios", "ios", "6.11.2", ("mac", "ios")),
         # Folders that no build of the target and version goes into
-        ("desktop", "macos", "6.1.1", "mac", None),
-        ("desktop", "clang_64", "6.12.0", "mac", None),
-        ("desktop", "android_arm64_v8a", "6.12.0", "linux", None),
-        ("desktop", "ios", "6.12.0", "mac", None),
-        ("desktop", "msvc22_64", "6.12.0", "windows", None),
-        ("desktop", "unknown", "6.12.0", "linux", None),
-        ("android", "gcc_arm64", "6.12.0", "linux", None),
-        ("ios", "macos", "6.12.0", "mac", None),
-        ("ios", "android_x86", "6.12.0", "mac", None),
-        ("wasm", "gcc_64", "6.12.0", "linux", None),
-        ("winrt", "msvc2019_64", "5.15.2", "windows", None),
-        ("qt", "gcc_64", "6.12.0", "linux", None),
+        ("desktop", "clang_64", "6.12.0", None),
+        ("desktop", "clang_64", "6.8.0", None),
+        ("desktop", "mingw_32", "6.8.0", None),
+        ("desktop", "msvc2022", "6.8.0", None),
+        ("desktop", "wasm_singlethread", "6.8.0", None),
+        ("desktop", "wasm_multithread", "6.12.0", None),
+        ("desktop", "android_arm64_v8a", "6.12.0", None),
+        ("desktop", "ios", "6.12.0", None),
+        ("desktop", "msvc22_64", "6.12.0", None),
+        ("desktop", "unknown", "6.12.0", None),
+        ("android", "android", "6.8.0", None),
+        ("android", "gcc_arm64", "6.12.0", None),
+        ("ios", "macos", "6.12.0", None),
+        ("ios", "android_x86", "6.12.0", None),
+        ("wasm", "gcc_64", "6.12.0", None),
+        ("winrt", "msvc2022_64", "6.12.0", None),
+        ("qt", "gcc_64", "6.12.0", None),
     ],
 )
-def test_get_host_and_arch(target, folder, version, own_host, expected):
+def test_get_host_and_arch(target, folder, version, expected):
     version = Version(version)
-    assert QtRepoProperty.get_host_and_arch(target, folder, version, own_host) == expected
+    assert QtRepoProperty.get_host_and_arch(target, folder, version) == expected
     if expected:
         # The names lead back to the folder
         assert QtRepoProperty.get_arch_dir_name(*expected, version) == folder
@@ -131,21 +137,18 @@ def test_get_host_and_arch(target, folder, version, own_host, expected):
         ("linux", "desktop", "6.12.0", ["linux_gcc_64"]),
         ("linux_arm64", "desktop", "6.12.0", ["linux_gcc_arm64"]),
         ("mac", "desktop", "6.12.0", ["clang_64"]),
-        ("windows", "desktop", "6.7.3", ["win64_llvm_mingw", "win64_mingw", "win64_msvc2019_64", "win64_msvc2019_arm64"]),
-        ("linux", "desktop", "6.6.3", ["gcc_64", "wasm_singlethread", "wasm_multithread"]),
-        ("windows", "desktop", "5.15.2", ["win32_mingw81", "win32_msvc2019", "win64_mingw81", "win64_msvc2019_64"]),
+        ("windows", "desktop", "6.8.0", ["win64_llvm_mingw", "win64_mingw", "win64_msvc2022_64"]),
         ("all_os", "android", "6.12.0", ["android_armv7", "android_arm64_v8a", "android_x86_64", "android_x86"]),
-        ("linux", "android", "6.6.3", ["android_armv7", "android_x86", "android_arm64_v8a", "android_x86_64"]),
         ("mac", "ios", "6.12.0", ["ios_device", "ios_simulator_arm64", "ios_simulator_x86_64"]),
+        ("mac", "ios", "6.8.0", ["ios"]),
         ("all_os", "wasm", "6.12.0", ["wasm_singlethread", "wasm_multithread"]),
     ],
 )
 def test_get_host_and_arch_undoes_get_arch_dir_name(host, target, version, arches):
     version = Version(version)
-    own_host = "linux" if host == "all_os" else host
     for arch in arches:
         folder = QtRepoProperty.get_arch_dir_name(host, arch, version)
-        assert QtRepoProperty.get_host_and_arch(target, folder, version, own_host) == (host, arch)
+        assert QtRepoProperty.get_host_and_arch(target, folder, version) == (host, arch)
 
 
 def test_get_host_and_arch_takes_the_native_arm64_build():
@@ -154,7 +157,55 @@ def test_get_host_and_arch_takes_the_native_arm64_build():
     version = Version("6.12.0")
     folder = QtRepoProperty.get_arch_dir_name("windows", "win64_msvc2022_arm64_cross_compiled", version)
     assert folder == "msvc2022_arm64"
-    assert QtRepoProperty.get_host_and_arch("desktop", folder, version, "windows") == (
+    assert QtRepoProperty.get_host_and_arch("desktop", folder, version) == (
         "windows_arm64",
         "win64_msvc2022_arm64",
+    )
+
+
+@pytest.mark.parametrize(
+    "host, arch, folder",
+    [
+        ("mac", "clang_64", MAC_DESKTOP_ARCH_DIR),
+        ("linux", "linux_gcc_64", "gcc_64"),
+        ("linux_arm64", "linux_gcc_arm64", "gcc_arm64"),
+        ("windows", "win64_msvc2022_64", WIN_MSVC_DESKTOP_ARCH_DIR),
+        ("windows", "win64_mingw", "mingw_64"),
+        ("windows", "win64_llvm_mingw", "llvm-mingw_64"),
+        ("all_os", "android_arm64_v8a", "android_arm64_v8a"),
+        ("all_os", "wasm_singlethread", "wasm_singlethread"),
+        ("mac", "ios", "ios"),
+    ],
+)
+def test_get_arch_dir_name(host, arch, folder):
+    for version in ("6.8.0", "6.12.0"):
+        assert QtRepoProperty.get_arch_dir_name(host, arch, Version(version)) == folder
+
+
+def test_desktop_arch_dirs():
+    assert MAC_DESKTOP_ARCH_DIR == "macos"
+    assert WIN_MSVC_DESKTOP_ARCH_DIR == "msvc2022_64"
+
+
+@pytest.mark.parametrize("version", ["6.8.0", "6.8.3", "6.12.1", "7.0.0"])
+def test_require_supported_qt_accepts(version):
+    assert OLDEST_QT == Version("6.8.0")
+    require_supported_qt(Version(version))
+
+
+@pytest.mark.parametrize("version", ["6.7.3", "6.0.0", "5.15.2", "5.9.0"])
+def test_require_supported_qt_refuses(version):
+    with pytest.raises(CliInputError) as e:
+        require_supported_qt(Version(version))
+    assert e.type is CliInputError
+    assert format(e.value) == f"This aqt installs Qt 6.8.0 and newer; Qt {version} is older than that."
+
+
+@pytest.mark.parametrize("host", ["all_os", "linux", "mac", "windows"])
+def test_android_lies_under_all_os_whichever_host_is_named(host):
+    archive_id = ArchiveId("qt", host, "android")
+    assert archive_id.to_url() == "online/qtsdkrepository/all_os/android/"
+    assert archive_id.all_extensions(Version("6.12.1")) == ["arm64_v8a", "armv7", "x86", "x86_64"]
+    assert archive_id.to_extension_folder("qtpdf", Version("6.8.3"), "683", "android_arm64_v8a") == (
+        "online/qtsdkrepository/all_os/extensions/qtpdf/683/qt6_683_arm64_v8a/"
     )

@@ -2,11 +2,12 @@
 
 import pytest
 
+import aqt.metadata
 from aqt.archives import QtArchives, TargetConfig, Updates
-from aqt.exceptions import CliInputError
+from aqt.exceptions import ArchiveDownloadError, CliInputError
 from aqt.helper import Settings, effective_package_name
 from aqt.installer import Cli
-from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, Version
+from aqt.metadata import ArchiveId, MetadataFactory, Version
 from aqt.updater import Updater
 
 
@@ -40,9 +41,11 @@ def ios_repository(request, monkeypatch):
         ext_folder + "/Updates.xml": "<Updates>" + package(pdf_name, "qtpdf") + "</Updates>",
     }
     Settings.load_settings()
-    monkeypatch.setattr(QtRepoProperty, "known_extensions", lambda v: {"qtpdf": Version("6.12.0")})
+    monkeypatch.setitem(aqt.metadata.KNOWN_EXTENSIONS, "qtpdf", Version("6.12.0"))
 
     def fetch(url):
+        if "/extensions/qtwebengine/" in url:
+            raise ArchiveDownloadError(f"Failed to retrieve file at {url}")
         if url == ext_root + "/":
             assert split
             return '<a href="61400/">61400/</a>'
@@ -138,7 +141,6 @@ def test_ios_mobile_patching(monkeypatch, tmp_path, arch):
     def unexpected(*args, **kwargs):
         pytest.fail("iOS must not use desktop-only patching")
 
-    monkeypatch.setattr(Updater, "patch_qmake", unexpected)
     monkeypatch.setattr(Updater, "make_qtenv2", unexpected)
     Updater.update(TargetConfig("6.12.0", "ios", arch, "mac"), tmp_path, "macos")
     assert calls == [

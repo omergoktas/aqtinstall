@@ -1,6 +1,8 @@
 # Changelog
 
-## v5.0.0 (2026-12-11)
+## v5.0.0 (2026-12-12)
+
+The fork becomes an installer of its own: Qt 6.8 and newer, its modules and its documentation, and Qt Creator, installed as Qt's Maintenance Tool leaves them, listed and removed again by the same program.
 
 ### Added
 
@@ -9,15 +11,18 @@
 
 ### Changed
 
-- Post-install patching in `Updater.update()` and `--noarchives` add-on installs now matches Qt 6's Maintenance Tool across desktop and cross-compiled builds (`qt.conf`, `target_qt.conf`, `lib/cmake/*.cmake`, `mkspecs/*.pri`, `qt-cmake` wrappers, `.prl`/`.pc`/`.la` files, and Unix execute bits on scripts from Windows-built archives).
+- Post-install patching in `Updater.update()` and `--noarchives` add-on installs now follows Qt's Maintenance Tool across desktop and cross-compiled builds (`qt.conf`, `target_qt.conf`, `lib/cmake/*.cmake`, `mkspecs/*.pri`, `qt-cmake` wrappers, `.prl`/`.pc`/`.la` files, and Unix execute bits on scripts from Windows-built archives).
+- A build's `qt.conf` and `target_qt.conf` name the version's documentation, `<outputdir>/Docs/Qt-<version>`, once `install-doc` has installed it, and the build's own `doc` folder until then, so `qmake -query QT_INSTALL_DOCS` always names a folder that exists.
+- `install-doc` and `list-doc` take the Qt version alone, `aqt install-doc 6.12.1`: Qt keeps the documentation once for every host.
+- `list-qt --arch` prints the architectures of Android and Windows in a fixed order.
 - Dropped unused runtime dependency `patch-ng` and metapackage `bs4` (using `beautifulsoup4` directly).
-- Simplified `.aqtinstall/` records to small `.json` files used for resume and skip-if-installed checks.
 - Rewrote `README.md` as standalone documentation covering every supported command, option, and setting.
 
 ### Removed
 
-- Subcommands: `install-tool`, `list-tool`, `install-src`, `install-doc`, `install-example`, `list-src`, `list-doc`, `list-example`, `install-qt-official`, `list-qt-official`, `uninstall-qt`, and `list-installed`.
-- Options and legacy features: `--autodesktop`, `--use-official-installer`, `-E`/`--external`, `--internal`, `--extension`, `--extensions`, `winrt`, the `qt` target, and KDE Qt 5.15.2 source patching.
+- Qt older than 6.8.0, Qt 5 with it: `install-qt`, `list-qt`, `install-doc`, `list-doc` and `uninstall-qt` refuse such a version, and the code for the older layouts of Qt's repository, for 32-bit builds, and for patching Qt 5's `qmake` and QtCore binaries is gone. Upstream's aqtinstall installs them.
+- Subcommands: `install-tool`, `list-tool`, `install-src`, `install-example`, `list-src`, `list-example`, `install-qt-official`, and `list-qt-official`.
+- Options and legacy features: `--autodesktop`, `--use-official-installer`, `-E`/`--external`, `--internal`, `--extension`, `--extensions`, `winrt`, and KDE Qt 5.15.2 source patching.
 - Sphinx documentation tree, ReadTheDocs config, Azure Pipelines config, and legacy `ci/` fixtures.
 
 ## v4.4.3 (2026-11-29)

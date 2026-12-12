@@ -34,7 +34,9 @@ import os
 import platform
 import posixpath
 import re
+import shutil
 import signal
+import stat
 import sys
 import tarfile
 import time
@@ -43,12 +45,12 @@ from logging import getLogger
 from logging.handlers import QueueHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, MutableMapping, Optional, Tuple
+from typing import Any, Dict, List, MutableMapping, Optional, Set, Tuple
 
 import py7zr
 
 import aqt
-from aqt.archives import QtArchives, QtCreatorArchives, QtPackage
+from aqt.archives import DocArchives, QtArchives, QtCreatorArchives, QtPackage
 from aqt.exceptions import (
     AqtException,
     ArchiveChecksumError,
@@ -74,7 +76,16 @@ from aqt.helper import (
     share_connection_budget,
     share_servers_known,
 )
-from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, SimpleSpec, Version, Versions, show_list
+from aqt.metadata import (
+    ArchiveId,
+    MetadataFactory,
+    QtRepoProperty,
+    SimpleSpec,
+    Version,
+    Versions,
+    require_supported_qt,
+    show_list,
+)
 from aqt.updater import Updater, dir_for_version
 
 # 7z signature header ("7z\xbc\xaf\x27\x1c")
@@ -136,6 +147,21 @@ class InstallArgParser(CommonInstallArgParser):
     archives: Optional[List[str]]
     noarchives: bool
     host_folder: Optional[str]
+
+
+class InstallDocArgParser(CommonInstallArgParser):
+    """Install-doc arguments and options"""
+
+    qt_version: str
+    modules: Optional[List[str]]
+    archives: Optional[List[str]]
+
+
+class ListDocArgParser(BaseArgumentParser):
+    """List-doc arguments and options"""
+
+    qt_version: str
+    modules: bool
 
 
 class InstallQtCreatorArgParser(CommonInstallArgParser):
@@ -210,13 +236,7 @@ class Cli:
         if arch is not None and arch != "":
             return arch
         if os_name == "linux" and target == "desktop":
-            try:
-                if Version(qt_version_or_spec) >= Version("6.7.0"):
-                    return "linux_gcc_64"
-                else:
-                    return "gcc_64"
-            except ValueError:
-                return "gcc_64"
+            return "linux_gcc_64"
         elif os_name == "linux_arm64" and target == "desktop":
             return "linux_gcc_arm64"
         elif os_name == "mac" and target == "desktop":
@@ -232,12 +252,6 @@ class Cli:
             except ValueError:
                 pass  # Version specs are resolved before choosing the final default.
             return "ios"
-        elif target == "android":
-            try:
-                if Version(qt_version_or_spec) >= Version("5.14.0"):
-                    return "android"
-            except ValueError:
-                pass
         elif os_name == "windows_arm64" and target == "desktop":
             return "win64_msvc2022_arm64"
         raise CliInputError("Please supply a target architecture.", should_show_help=True)
@@ -264,7 +278,7 @@ class Cli:
                 f"A Qt folder belongs to one version of Qt, so give the version in full, "
                 f"such as 6.12.0, in place of '{qt_version_or_spec}'."
             ) from e
-        names = QtRepoProperty.get_host_and_arch(target, folder, version, Cli._get_effective_os_name("all_os"))
+        names = QtRepoProperty.get_host_and_arch(target, folder, version)
         if names is None:
             raise CliInputError(
                 f"'{folder}' is neither a host ({', '.join(Cli.HOSTS)}) "
@@ -278,39 +292,26 @@ class Cli:
         return mirror.startswith(("http://", "https://", "ftp://"))
 
     @staticmethod
-    def _determine_qt_version(
-        qt_version_or_spec: str, host: str, target: str, arch: str, base_url: str = Settings.baseurl
-    ) -> Version:
-        def choose_highest(x: Optional[Version], y: Optional[Version]) -> Optional[Version]:
-            if x and y:
-                return max(x, y)
-            return x or y
-
-        def opt_version_for_spec(ext: str, _spec: SimpleSpec) -> Optional[Version]:
-            try:
-                meta = MetadataFactory(ArchiveId("qt", host, target), spec=_spec, base_url=base_url)
-                return meta.fetch_latest_version(ext)
-            except AqtException:
-                return None
-
+    def _determine_qt_version(qt_version_or_spec: str, host: str, target: str, base_url: str = Settings.baseurl) -> Version:
+        """Returns the version that is asked for: the one given in full, or the newest one that
+        Qt's repository has for the host and the target among those a specification allows."""
         try:
-            return Version(qt_version_or_spec)
+            version = Version(qt_version_or_spec)
         except ValueError:
-            pass
-        try:
-            spec = SimpleSpec(qt_version_or_spec)
-        except ValueError as e:
-            raise CliInputError(f"Invalid version or SimpleSpec: '{qt_version_or_spec}'\n" + SimpleSpec.usage()) from e
-        else:
-            version: Optional[Version] = None
-            for ext in QtRepoProperty.possible_extensions_for_arch(arch):
-                version = choose_highest(version, opt_version_for_spec(ext, spec))
-            if not version:
-                raise CliInputError(
-                    f"No versions of Qt exist for spec={spec} with host={host}, target={target}, arch={arch}"
-                )
-            getLogger("aqt.installer").info(f"Resolved spec '{qt_version_or_spec}' to {version}")
-            return version
+            try:
+                spec = SimpleSpec(qt_version_or_spec)
+            except ValueError as e:
+                raise CliInputError(f"Invalid version or SimpleSpec: '{qt_version_or_spec}'\n" + SimpleSpec.usage()) from e
+            try:
+                newest = MetadataFactory(ArchiveId("qt", host, target), spec=spec, base_url=base_url).fetch_latest_version()
+            except AqtException:
+                newest = None
+            if not newest:
+                raise CliInputError(f"No versions of Qt exist for spec={spec} with host={host}, target={target}")
+            getLogger("aqt.installer").info(f"Resolved spec '{qt_version_or_spec}' to {newest}")
+            version = newest
+        require_supported_qt(version)
+        return version
 
     @staticmethod
     def choose_archive_dest(archive_dest: Optional[str], keep: bool, temp_dir: str) -> Path:
@@ -334,7 +335,7 @@ class Cli:
         start_time = time.perf_counter()
         self.show_aqt_version()
         target: str = args.target
-        qt_version_or_spec: str = getattr(args, "qt_version", getattr(args, "qt_version_spec", ""))
+        qt_version_or_spec: str = args.qt_version_spec
         os_name, given_arch = Cli._host_and_arch(args.host, target, qt_version_or_spec, args.arch)
         effective_os_name: str = Cli._get_effective_os_name(os_name)
         arch: str = self._set_arch(given_arch, os_name, target, qt_version_or_spec)
@@ -357,11 +358,7 @@ class Cli:
             base = args.base
         else:
             base = Settings.baseurl
-        if hasattr(args, "qt_version_spec"):
-            qt_version: str = str(Cli._determine_qt_version(args.qt_version_spec, os_name, target, arch, base_url=base))
-        else:
-            qt_version = args.qt_version
-            Cli._validate_version_str(qt_version)
+        qt_version: str = str(Cli._determine_qt_version(qt_version_or_spec, os_name, target, base_url=base))
 
         if qt_version != qt_version_or_spec:
             arch = self._set_arch(given_arch, os_name, target, qt_version)
@@ -405,6 +402,11 @@ class Cli:
 
         target_config = qt_archives.get_target_config()
         target_config.os_name = effective_os_name
+        # The record of every archive says which Qt build it is part of, so that
+        # list-installed and uninstall-qt find the build's archives again
+        qt_folder = Cli._qt_folder(effective_os_name, arch, _version)
+        for qt_package in qt_archives.get_packages():
+            qt_package.qt_folder = qt_folder
 
         with TemporaryDirectory() as temp_dir:
             _archive_dest = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
@@ -464,6 +466,51 @@ class Cli:
             )
             if args.dry_run:
                 return
+        self.logger.info("Finished installation")
+        self.logger.info("Time elapsed: {time:.8f} second".format(time=time.perf_counter() - start_time))
+
+    def run_install_doc(self, args: InstallDocArgParser) -> None:
+        """Run the install-doc subcommand: installs the documentation of a Qt version into the
+        Docs folder of the output folder, and names it in the qt.conf of the version's builds."""
+        start_time = time.perf_counter()
+        self.show_aqt_version()
+        Cli._validate_version_str(args.qt_version)
+        version = Version(args.qt_version)
+        require_supported_qt(version)
+        base_dir = os.getcwd() if args.outputdir is None else args.outputdir
+        keep: bool = args.keep or Settings.always_keep_archives
+        if args.base is not None:
+            if not self._check_mirror(args.base):
+                raise CliInputError(
+                    "The `--base` option requires a url where the path `online/qtsdkrepository` exists.",
+                    should_show_help=True,
+                )
+            base = args.base
+        else:
+            base = Settings.baseurl
+        timeout = (
+            (args.timeout, args.timeout)
+            if args.timeout is not None
+            else (Settings.connection_timeout, Settings.response_timeout)
+        )
+        modules = args.modules
+        doc_archives: DocArchives = retry_on_bad_connection(
+            lambda base_url: DocArchives(
+                args.qt_version,
+                base=base_url,
+                subarchives=args.archives,
+                modules=modules,
+                all_extra=modules is not None and "all" in modules,
+                timeout=timeout,
+            ),
+            base,
+        )
+        with TemporaryDirectory() as temp_dir:
+            _archive_dest = Cli.choose_archive_dest(args.archive_dest, keep, temp_dir)
+            run_installer(doc_archives.get_packages(), base_dir, keep, _archive_dest, dry_run=args.dry_run)
+        if args.dry_run:
+            return
+        Updater.update_documentation_path(Path(base_dir), version)
         self.logger.info("Finished installation")
         self.logger.info("Time elapsed: {time:.8f} second".format(time=time.perf_counter() - start_time))
 
@@ -543,6 +590,18 @@ class Cli:
         grouped = ((key, list(group)) for key, group in itertools.groupby(versions, lambda v: (v.major, v.minor)))
         print(format(Versions((i, group) for i, (_, group) in enumerate(grouped))))
 
+    def run_list_doc(self, args: ListDocArgParser) -> None:
+        """Run the list-doc subcommand: prints the archives of a Qt version's documentation, or
+        the add-on modules that have documentation of their own."""
+        Cli._validate_version_str(args.qt_version)
+        version = Version(args.qt_version)
+        require_supported_qt(version)
+        meta = MetadataFactory(
+            archive_id=ArchiveId("qt", "all_os", ArchiveId.DOC_TARGET),
+            doc_query=MetadataFactory.DocQuery(version, args.modules),
+        )
+        show_list(meta)
+
     def show_help(self, args=None):
         """Display help message"""
         self.parser.print_help()
@@ -556,6 +615,76 @@ class Cli:
     def show_aqt_version(self, args: Optional[list[str]] = None) -> None:
         """Display version information"""
         self.logger.info(self._format_aqt_version())
+
+    @staticmethod
+    def _qt_folder(os_name: str, arch: str, version: Version) -> str:
+        """Returns the folder of a Qt build under the output folder, such as 6.12.0/gcc_arm64."""
+        return posixpath.join(dir_for_version(version), QtRepoProperty.get_arch_dir_name(os_name, arch, version))
+
+    def run_uninstall_qt(self, args: InstallArgParser) -> None:
+        """Run the uninstall-qt subcommand: removes a Qt build that aqt installed, or only the
+        add-on modules named."""
+        self.show_aqt_version()
+        Cli._validate_version_str(args.qt_version)
+        require_supported_qt(Version(args.qt_version))
+        host, given_arch = Cli._host_and_arch(args.host, args.target, args.qt_version, args.arch)
+        arch = self._set_arch(given_arch, host, args.target, args.qt_version)
+        if not arch:
+            raise CliInputError("Please supply a target architecture.", should_show_help=True)
+        qt_folder = Cli._qt_folder(Cli._get_effective_os_name(host), arch, Version(args.qt_version))
+        uninstall_qt(args.outputdir or os.getcwd(), qt_folder, args.modules)
+
+    def run_list_installed(self, args: InstallArgParser) -> None:
+        """Run the list-installed subcommand: prints a line for every Qt build that aqt installed
+        into the output folder, the build's folder and then its add-on modules. A build is
+        printed only when Qt itself is there in full, and a module only when it is; a warning
+        names what is left out."""
+        for qt_folder, parts in sorted(installed_qt(args.outputdir or os.getcwd()).items()):
+            unfinished = sorted(module or "Qt itself" for module, whole in parts.items() if not whole)
+            if unfinished:
+                self.logger.warning(f"{qt_folder}: not installed in full: {', '.join(unfinished)}. Run install-qt again.")
+            modules = sorted(module for module, whole in parts.items() if module and whole)
+            if parts.get(""):
+                print(" ".join([qt_folder, *modules]))
+            elif "" not in parts:
+                self.logger.warning(
+                    f"{qt_folder}: aqt has no record of Qt itself there, only of {', '.join(modules) or 'no module'}."
+                )
+
+    def _set_uninstall_qt_parser(self, uninstall_qt_parser):
+        uninstall_qt_parser.set_defaults(func=self.run_uninstall_qt)
+        uninstall_qt_parser.add_argument(
+            "host",
+            metavar="(HOST | FOLDER)",
+            help=f"host os name: {', '.join(Cli.HOSTS)}; or the folder of the Qt build, such as gcc_arm64, "
+            "as list-installed prints it, in place of the host and the architecture",
+        )
+        uninstall_qt_parser.add_argument(
+            "target",
+            choices=TARGETS,
+            help="Target SDK",
+        )
+        uninstall_qt_parser.add_argument("qt_version", metavar="VERSION", help='Qt version in the format of "6.X.Y"')
+        uninstall_qt_parser.add_argument(
+            "arch",
+            nargs="?",
+            help="The architecture the Qt was installed with, such as linux_gcc_64; left out when a folder is given",
+        )
+        uninstall_qt_parser.add_argument(
+            "-O", "--outputdir", nargs="?", help="The output directory the Qt was installed into (default current directory)"
+        )
+        uninstall_qt_parser.add_argument(
+            "-m",
+            "--modules",
+            nargs="+",
+            help="Remove only these add-on modules, and leave the rest of the Qt (default: remove the whole Qt)",
+        )
+
+    def _set_list_installed_parser(self, list_installed_parser):
+        list_installed_parser.set_defaults(func=self.run_list_installed)
+        list_installed_parser.add_argument(
+            "-O", "--outputdir", nargs="?", help="The output directory to look in (default current directory)"
+        )
 
     def _set_install_qt_parser(self, install_qt_parser):
         install_qt_parser.set_defaults(func=self.run_install_qt)
@@ -581,9 +710,9 @@ class Cli:
             "arch",
             nargs="?",
             help="left out when a folder is given in place of the host"
-            "\ntarget linux/desktop:   linux_gcc_64, gcc_64, wasm_32"
+            "\ntarget linux/desktop:   linux_gcc_64"
             "\ntarget linux_arm64:     linux_gcc_arm64"
-            "\ntarget mac/desktop:     clang_64, wasm_32"
+            "\ntarget mac/desktop:     clang_64"
             "\ntarget mac/ios:         ios (<6.12), ios_device, ios_simulator_arm64, ios_simulator_x86_64 (6.12+)"
             "\ntarget windows/desktop: win64_msvc2022_64, win64_msvc2022_arm64_cross_compiled, win64_mingw"
             "\ntarget windows_arm64:   win64_msvc2022_arm64"
@@ -626,6 +755,38 @@ class Cli:
         )
         self._set_common_options(install_qtcreator_parser)
 
+    def _set_install_doc_parser(self, install_doc_parser):
+        install_doc_parser.set_defaults(func=self.run_install_doc)
+        install_doc_parser.add_argument("qt_version", metavar="VERSION", help='Qt version in the format of "6.X.Y"')
+        self._set_common_options(install_doc_parser)
+        install_doc_parser.add_argument(
+            "-m",
+            "--modules",
+            nargs="*",
+            help="Also install the documentation of these add-on modules, as `list-doc VERSION --modules` "
+            "names them, or of all of them with `all`",
+        )
+        install_doc_parser.add_argument(
+            "--archives",
+            nargs="*",
+            help="Install only these archives of Qt's own documentation, as `list-doc VERSION` names them. "
+            "The archive qt5 holds qdoc's shared settings. (Default: all archives).",
+        )
+
+    def _make_list_doc_parser(self, subparsers: argparse._SubParsersAction):
+        list_parser: ListDocArgParser = subparsers.add_parser(
+            "list-doc",
+            description="List the archives of a Qt version's documentation, for install-doc's --archives.",
+        )
+        list_parser.add_argument("qt_version", metavar="VERSION", help='Qt version in the format of "6.X.Y"')
+        list_parser.add_argument(
+            "-m",
+            "--modules",
+            action="store_true",
+            help="List the add-on modules that have documentation of their own, for install-doc's --modules.",
+        )
+        list_parser.set_defaults(func=self.run_list_doc)
+
     def _make_all_parsers(self, subparsers: argparse._SubParsersAction) -> None:
         """Creates all command parsers and adds them to the subparsers"""
 
@@ -641,8 +802,27 @@ class Cli:
             self._set_install_qtcreator_parser,
             None,
         )
+        make_parser(
+            "uninstall-qt",
+            "Remove a Qt that aqt installed, or only some of its add-on modules.",
+            self._set_uninstall_qt_parser,
+            None,
+        )
+        make_parser(
+            "list-installed",
+            "List the Qt builds that aqt installed into a directory, each with its add-on modules.",
+            self._set_list_installed_parser,
+            None,
+        )
+        make_parser(
+            "install-doc",
+            "Install the documentation of a Qt version, for qdoc, Qt Creator and Qt Assistant.",
+            self._set_install_doc_parser,
+            None,
+        )
         self._make_list_qt_parser(subparsers)
         self._make_list_qtcreator_parser(subparsers)
+        self._make_list_doc_parser(subparsers)
 
         help_parser = subparsers.add_parser("help")
         help_parser.set_defaults(func=self.show_help)
@@ -839,7 +1019,6 @@ class Cli:
         *,
         allow_latest: bool = False,
         allow_empty: bool = False,
-        allow_minus: bool = False,
     ) -> None:
         if allow_latest and version_str == "latest":
             return
@@ -848,8 +1027,6 @@ class Cli:
                 return
             raise CliInputError("Invalid empty version! Please use the form '6.X.Y'.")
         try:
-            if "-" in version_str and allow_minus:
-                version_str = version_str[: version_str.find("-")]
             Version(version_str)
         except ValueError as e:
             raise CliInputError(f"Invalid version: '{version_str}'! Please use the form '6.X.Y'.") from e
@@ -869,9 +1046,7 @@ class Cli:
         is_win_desktop_msvc_arm64 = (
             host == "windows" and target == "desktop" and is_msvc and arch.endswith(("arm64", "arm64_cross_compiled"))
         )
-        if version < Version("6.0.0") or (
-            target not in ["ios", "android", "wasm"] and not is_wasm and not is_win_desktop_msvc_arm64
-        ):
+        if target not in ["ios", "android", "wasm"] and not is_wasm and not is_win_desktop_msvc_arm64:
             if host_folder is not None:
                 self.logger.warning("Option `--host-folder` has no effect: this Qt build needs no desktop Qt.")
             return None
@@ -1039,7 +1214,9 @@ def _is_7zfile(archive: Path) -> bool:
         return False
 
 
+# The folder of the output folder that records which archives are installed there
 INSTALLED_RECORDS_FOLDER = ".aqtinstall"
+# How many of an archive's files its record names, to tell later that they are still there
 FILES_PER_INSTALLED_RECORD = 3
 
 
@@ -1049,6 +1226,13 @@ def _installed_record(output_dir: str, qt_package: QtPackage) -> Path:
     return Path(output_dir) / INSTALLED_RECORDS_FOLDER / f"{qt_package.archive}.{digest}.json"
 
 
+def _files_list_of(record: Path) -> Path:
+    """Returns the file beside `record` that lists every file, link and folder its archive
+    brought, one a line, a folder with a slash at its end. Uninstalling the archive removes
+    them."""
+    return record.with_suffix(".files")
+
+
 def _has_its_files(facts: Dict[str, Any], extracted_to: str) -> bool:
     """Tells whether the files that a record names are still where its archive was unpacked."""
     files = facts.get("files")
@@ -1056,13 +1240,15 @@ def _has_its_files(facts: Dict[str, Any], extracted_to: str) -> bool:
 
 
 def _is_installed(record: Path, extracted_to: str) -> bool:
-    """Tells whether the archive of `record` is installed: it was unpacked in full once, and the
-    files its record names are still where they were unpacked."""
+    """Tells whether the archive of `record` is installed: it was unpacked in full once, the list
+    of what it brought lies beside its record, and the files its record names are still where
+    they were unpacked. An archive without that list could not be uninstalled, so it counts as
+    not installed, and a later run installs it again and writes the list."""
     try:
         facts = json.loads(record.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(facts, dict) and _has_its_files(facts, extracted_to)
+    return isinstance(facts, dict) and _files_list_of(record).is_file() and _has_its_files(facts, extracted_to)
 
 
 def _write_whole(file: Path, text: str) -> None:
@@ -1073,25 +1259,207 @@ def _write_whole(file: Path, text: str) -> None:
 
 
 def _record_as_installed(record: Path, qt_package: QtPackage, extracted_to: str, names: List[str]) -> None:
-    """Records a few sample files from the archive so later runs skip already-installed archives."""
+    """Records the archive as installed: what it is part of, a few of the files it brought, and
+    beside the record the list of everything it brought. An archive that brought no file gets
+    no record, and so is installed again by a later run."""
+    brought: List[str] = []
     samples: List[str] = []
     for name in names:
+        path = Path(extracted_to, name)
         if "\n" in name or "\r" in name:
             continue
-        path = Path(extracted_to, name)
-        if not path.is_symlink() and path.is_file():
-            samples.append(name)
-            if len(samples) >= FILES_PER_INSTALLED_RECORD:
-                break
+        if path.is_symlink():
+            brought.append(name)
+        elif path.is_file():
+            brought.append(name)
+            if len(samples) < FILES_PER_INSTALLED_RECORD:
+                samples.append(name)
+        elif path.is_dir():
+            brought.append(name.rstrip("/") + "/")
     if not samples:
         return
     record.parent.mkdir(parents=True, exist_ok=True)
+    _write_whole(_files_list_of(record), "".join(name + "\n" for name in brought))
     facts = {
         "archive": qt_package.archive_path,
+        "package": qt_package.pkg_update_name,
+        "archives_of_package": qt_package.archives_of_package,
+        "qt": qt_package.qt_folder,
+        "module": qt_package.module,
         "into": qt_package.archive_install_path,
         "files": samples,
     }
     _write_whole(record, json.dumps(facts, indent=1))
+
+
+def _records_of_qt(output_dir: str) -> List[Tuple[Path, Dict[str, Any]]]:
+    """Returns the record of every archive in `output_dir` that is part of a Qt build, with what
+    the record says."""
+    records: List[Tuple[Path, Dict[str, Any]]] = []
+    for record in sorted(Path(output_dir, INSTALLED_RECORDS_FOLDER).glob("*.json")):
+        try:
+            facts = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(facts, dict) and isinstance(facts.get("qt"), str) and facts["qt"]:
+            records.append((record, facts))
+    return records
+
+
+def installed_qt(output_dir: str) -> Dict[str, Dict[str, bool]]:
+    """Returns the Qt builds that aqt installed into `output_dir`, each by its folder there, such
+    as 6.12.0/gcc_arm64. A build has its parts by name, Qt itself under the empty name and every
+    add-on module under its own, and for each part whether it is there in full: every archive of
+    its package has a record, and the files the records name are still there. A part that has
+    no record at all is not among them. Nothing is asked of a server."""
+    parts: Dict[Tuple[str, str], List[int]] = {}
+    for _record, facts in _records_of_qt(output_dir):
+        there, needed = parts.setdefault((facts["qt"], str(facts.get("module", ""))), [0, 0])
+        if _has_its_files(facts, os.path.join(output_dir, str(facts.get("into", "")))):
+            there += 1
+        try:
+            needed = max(needed, int(facts.get("archives_of_package", 0)))
+        except (TypeError, ValueError):
+            pass
+        parts[(facts["qt"], str(facts.get("module", "")))] = [there, needed]
+    builds: Dict[str, Dict[str, bool]] = {}
+    for (qt_folder, module), (there, needed) in parts.items():
+        builds.setdefault(qt_folder, {})[module] = there > 0 and there >= needed
+    return builds
+
+
+def _remove_file(path: str) -> None:
+    """Removes a file or a link. Windows refuses to remove a read-only file as it is, so there
+    the file is made writable first. Elsewhere it is the folder that decides, and a refusal
+    stands."""
+    try:
+        os.unlink(path)
+    except PermissionError:
+        if os.name != "nt" or os.path.islink(path):
+            raise
+        os.chmod(path, stat.S_IWRITE)
+        os.unlink(path)
+
+
+def _remove_folder(path: str) -> None:
+    """Removes a folder with all it holds, on Windows its read-only files too."""
+
+    def remove_read_only(remove: Any, failed: str, error: BaseException) -> None:
+        if os.path.islink(failed) or not os.path.isfile(failed):
+            raise error
+        os.chmod(failed, stat.S_IWRITE)
+        remove(failed)
+
+    if os.name != "nt":
+        shutil.rmtree(path)
+    else:
+        shutil.rmtree(path, onexc=remove_read_only)
+
+
+def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] = None) -> None:
+    """Removes the Qt build that aqt installed into `qt_folder` of `output_dir`, such as
+    6.12.0/gcc_arm64, or only the add-on modules named.
+
+    A module goes file by file, from the lists that the records of its archives keep, together
+    with every folder that this leaves empty. A file or a folder that an archive which stays
+    also brought stays. With `modules` left out, the whole folder of the build goes; an empty list of modules
+    removes nothing. Nothing is asked of a server."""
+    logger = getLogger("aqt.installer")
+    records = [(record, facts) for record, facts in _records_of_qt(output_dir) if facts["qt"] == qt_folder]
+    if not records:
+        raise CliInputError(
+            f"No Qt in '{qt_folder}' is recorded in '{Path(output_dir, INSTALLED_RECORDS_FOLDER)}'. "
+            "aqt removes only what it installed itself."
+        )
+    qt_path = os.path.normpath(os.path.join(output_dir, qt_folder))
+    if os.path.islink(qt_path):
+        raise CliInputError(f"'{qt_path}' is a link to a folder. Remove the Qt it points to yourself.")
+
+    def forget(record: Path) -> None:
+        record.unlink(missing_ok=True)
+        _files_list_of(record).unlink(missing_ok=True)
+
+    if modules is None:
+        if os.path.isdir(qt_path):
+            _remove_folder(qt_path)
+        for record, _facts in records:
+            forget(record)
+        try:
+            os.rmdir(os.path.dirname(qt_path))
+        except OSError:
+            pass  # The version's folder holds other builds, or is the output folder itself
+        logger.info(f"Removed Qt from {qt_path}")
+        return
+
+    def brought_by(record: Path, facts: Dict[str, Any]) -> List[str]:
+        unpacked_to = os.path.join(output_dir, str(facts.get("into", "")))
+        names = _files_list_of(record).read_text(encoding="utf-8").splitlines()
+        return [os.path.normpath(os.path.join(unpacked_to, name)) for name in names if name]
+
+    # An extension is recorded without its version, however it was asked for
+    modules = [module.split("@", 1)[0] for module in modules]
+    if "" in modules:
+        raise CliInputError("A module to remove needs a name. To remove the whole Qt, leave --modules out.")
+    staying: Set[str] = set()
+    for record, facts in records:
+        if facts.get("module") not in modules:
+            try:
+                staying.update(brought_by(record, facts))
+            except OSError as e:
+                raise CliInputError(
+                    f"The record '{record}' has no list of its files, so aqt cannot tell which files "
+                    "a module shares with it. Install that Qt again, and then remove the module."
+                ) from e
+    inside = qt_path + os.sep
+    real_qt = os.path.realpath(qt_path) + os.sep
+    parents_in_qt: Dict[str, bool] = {}
+
+    def lies_in_qt(path: str) -> bool:
+        """Tells whether `path` lies in the build's folder itself, and not behind a link in it
+        that leads out of it."""
+        parent = os.path.dirname(path)
+        if parent not in parents_in_qt:
+            parents_in_qt[parent] = (os.path.realpath(parent) + os.sep).startswith(real_qt)
+        return parents_in_qt[parent]
+
+    for module in dict.fromkeys(modules):
+        leaving = [(record, facts) for record, facts in records if facts.get("module") == module]
+        if not leaving:
+            logger.warning(f"{module} is not recorded as installed in {qt_path}; nothing to remove")
+            continue
+        removed = 0
+        folders: Set[str] = set()
+        for record, facts in leaving:
+            try:
+                paths = brought_by(record, facts)
+            except OSError as e:
+                raise CliInputError(
+                    f"The record of {module} has no list of its files ('{_files_list_of(record)}'). "
+                    "Install the module again, and then remove it."
+                ) from e
+            for path in paths:
+                if not path.startswith(inside) or path in staying or not lies_in_qt(path):
+                    continue
+                if os.path.islink(path) or os.path.isfile(path):
+                    _remove_file(path)
+                    removed += 1
+                    folder = os.path.dirname(path)
+                else:
+                    folder = path  # A folder that the archive brought, which may hold nothing
+                while folder.startswith(inside) and folder not in folders:
+                    folders.add(folder)
+                    folder = os.path.dirname(folder)
+        # The longest path first, so a folder goes before the folder that holds it
+        for folder in sorted(folders, key=len, reverse=True):
+            if folder in staying:
+                continue
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass  # It still holds something that is not the module's, or it is gone
+        for record, _facts in leaving:
+            forget(record)
+        logger.info(f"Removed {module} from {qt_path}: {removed} files")
 
 
 def installer(

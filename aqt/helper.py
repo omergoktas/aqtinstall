@@ -956,13 +956,6 @@ class MyConfigParser(ConfigParser):
             result = fallback
         return result
 
-    def getlistint(self, section: str, option: str, fallback: List[int] = []) -> List[int]:
-        try:
-            result = [int(x) for x in self.getlist(section, option)]
-        except Exception:
-            result = fallback
-        return result
-
     def getenv(self, section, option):
         key = section.upper() + "_" + option.upper()
         if key in self.acceptable_env_keys:
@@ -1009,12 +1002,6 @@ class SettingsClass:
                     self.configfile = os.path.join(os.path.dirname(__file__), "settings.ini")
                     self.loggingconf = os.path.join(os.path.dirname(__file__), "logging.ini")
                     self.config.read(self.configfile)
-
-    def _get_config(self) -> ConfigParser:
-        """Safe getter for config that ensures it's initialized."""
-        self._initialize()
-        assert self.config is not None
-        return self.config
 
     def set_ignore_hash_for_session(self, value: bool) -> None:
         """Override the INSECURE_NOT_FOR_PRODUCTION_ignore_hash setting for the current session without modifying config."""

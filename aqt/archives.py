@@ -46,7 +46,7 @@ from aqt.exceptions import (
     NoPackageFound,
 )
 from aqt.helper import Settings, effective_package_name, get_hash, getUrl, ssplit
-from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, Version
+from aqt.metadata import KNOWN_EXTENSIONS, ArchiveId, MetadataFactory, QtRepoProperty, Version, require_supported_qt
 
 
 @dataclass
@@ -73,6 +73,14 @@ class QtPackage:
     package_desc: str
     pkg_update_name: str
     version: Optional[Version] = field(default=None)
+    # The add-on module the archive is part of, as `--modules` names it; empty for Qt itself
+    module: str = ""
+    # How many archives of its package the install takes, which are all of them unless
+    # `--archives` names fewer
+    archives_of_package: int = 0
+    # The folder of the Qt build the archive is part of, under the output folder, such as
+    # 6.12.0/gcc_arm64; empty for an archive that is no part of a Qt build
+    qt_folder: str = ""
 
     def __repr__(self):
         v_info = f", version={self.version}" if self.version else ""
@@ -125,6 +133,10 @@ class ModuleToPackage:
     def has_package(self, package_name: str):
         return package_name in self._packages_to_modules
 
+    def module_of(self, package_name: str) -> Optional[str]:
+        """Returns the module that `package_name` is one of the possible packages of."""
+        return self._packages_to_modules.get(package_name)
+
     def get_modules(self) -> Iterable[str]:
         return self._modules_to_packages.keys()
 
@@ -176,15 +188,10 @@ class PackageUpdate:
         return self.effective_name.split(".")[-1]
 
     def is_base_package(self) -> bool:
-        return self.effective_name in (
-            f"qt.qt{self.version.major}.{self._version_str()}.{self.arch}",
-            f"qt.{self._version_str()}.{self.arch}",
-        )
+        return self.effective_name == f"qt.qt{self.version.major}.{self._version_str()}.{self.arch}"
 
     def _version_str(self) -> str:
-        return ("{0.major}{0.minor}" if self.version == Version("5.9.0") else "{0.major}{0.minor}{0.patch}").format(
-            self.version
-        )
+        return "{0.major}{0.minor}{0.patch}".format(self.version)
 
 
 @dataclass(init=False)
@@ -322,6 +329,7 @@ class QtArchives:
         timeout=(5, 5),
     ):
         self.version: Version = Version(version_str)
+        require_supported_qt(self.version)
         self.target: str = target
         self.arch: str = arch
         self.os_name: str = os_name
@@ -341,13 +349,12 @@ class QtArchives:
 
     def _validate_extension_requests(self) -> Dict[str, str]:
         """Validate explicit versions before downloading any repository metadata."""
-        known = QtRepoProperty.known_extensions(self.version)
         versions: Dict[str, str] = {}
         for module in sorted(self.mod_list):
             if "@" not in module:
                 continue
             name, version_text = module.split("@", 1)
-            threshold = known.get(name)
+            threshold = KNOWN_EXTENSIONS.get(name)
             if threshold is None or self.version < threshold:
                 raise CliInputError(f"Extension version specifiers are not supported for '{name}' with Qt {self.version}.")
             try:
@@ -382,9 +389,7 @@ class QtArchives:
         return package_name in self._base_package_names() or "debug_info" in package_name
 
     def _version_str(self) -> str:
-        return ("{0.major}{0.minor}" if self.version == Version("5.9.0") else "{0.major}{0.minor}{0.patch}").format(
-            self.version
-        )
+        return "{0.major}{0.minor}{0.patch}".format(self.version)
 
     def _arch_ext(self) -> str:
         ext = QtRepoProperty.extension_for_arch(self.arch, self.version)
@@ -393,20 +398,16 @@ class QtArchives:
     def _base_module_name(self) -> str:
         """
         This is the name for the base Qt module, whose PackageUpdate.Name property would be
-        'qt.123.gcc_64' or 'qt.qt1.123.gcc_64' for Qt 1.2.3, for architecture gcc_64.
+        'qt.qt6.6121.linux_gcc_64' for Qt 6.12.1, for architecture linux_gcc_64.
         """
         return "qt_base"
 
     def _base_package_names(self) -> Iterable[str]:
         """
-        This is a list of all potential PackageUpdate.Name properties for the base Qt module,
-        which would be 'qt.123.gcc_64' or 'qt.qt1.123.gcc_64' for Qt 1.2.3, for architecture gcc_64,
-        or 'qt.123.src' or 'qt.qt1.123.src' for the source module.
+        The PackageUpdate.Name of the base Qt module: 'qt.qt6.6121.linux_gcc_64' for Qt 6.12.1, for
+        architecture linux_gcc_64, or 'qt.qt6.6121.doc' for its documentation.
         """
-        return (
-            f"qt.qt{self.version.major}.{self._version_str()}.{self.arch}",
-            f"qt.{self._version_str()}.{self.arch}",
-        )
+        return (f"qt.qt{self.version.major}.{self._version_str()}.{self.arch}",)
 
     def _module_name_suffix(self, module: str) -> str:
         return f"{module}.{self.arch}"
@@ -429,33 +430,18 @@ class QtArchives:
                 continue
             suffix = self._module_name_suffix(module)
             prefix = "qt.qt{}.{}.".format(self.version.major, self._version_str())
-            basic_prefix = "qt.{}.".format(self._version_str())
-
-            # All possible package name formats
+            # A module of Qt itself, an add-on module, or an extension
             package_names = [
                 f"{prefix}{suffix}",
-                f"{basic_prefix}{suffix}",
                 f"{prefix}addons.{suffix}",
-                f"{basic_prefix}addons.{suffix}",
                 f"extensions.{module}.{self._version_str()}.{self.arch}",
-                f"{prefix}{module}.{self.arch}",  # Qt6.8+ format
-                f"{basic_prefix}{module}.{self.arch}",  # Qt6.8+ format
-                f"{prefix}addons.{module}.{self.arch}",  # Qt6.8+ addons format
-                f"{basic_prefix}addons.{module}.{self.arch}",  # Qt6.8+ addons format
             ]
-
-            target_packages.add(module, list(set(package_names)))  # Remove duplicates
+            target_packages.add(module, package_names)
 
         return target_packages
 
     def _get_archives(self):
-        if self.version >= Version("6.8.0"):
-            name = (
-                f"qt{self.version.major}_{self._version_str()}"
-                f"/qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
-            )
-        else:
-            name = f"qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
+        name = f"qt{self.version.major}_{self._version_str()}/qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
         self._get_archives_base(name)
 
     def _resolve_os_segment(self) -> str:
@@ -467,10 +453,10 @@ class QtArchives:
          - linux -> linux_x64
          - linux_arm64 -> linux_arm64
          - windows_arm64 -> windows_arm64
-         - android target (>= 6.7) -> all_os
+         - android target -> all_os
         """
         os_name = self.os_name
-        if self.target == "android" and self.version >= Version("6.7.0"):
+        if self.target == "android":
             return "all_os"
         if os_name == "windows":
             return f"{os_name}_x86"
@@ -488,23 +474,17 @@ class QtArchives:
         update_xml_url = posixpath.join(os_target_folder, "Updates.xml")
         update_xml_text = self._download_update_xml(update_xml_url)
         update_xmls = [UpdateXmls(os_target_folder, update_xml_text)]
-
-        # Qt 6.8+ introduces separate extension repositories.
-        if self.version >= Version("6.8.0"):
-            update_xmls.extend(self._collect_extension_update_xmls(os_segment))
-
+        update_xmls.extend(self._collect_extension_update_xmls(os_segment))
         self._parse_update_xmls(update_xmls, self._target_packages())
 
-    def _compute_extension_arch(self, os_segment: str) -> Optional[str]:
-        """Normalize the arch segment for extension repositories (Qt >= 6.8).
-
-        Returns None for versions where extensions are not used.
-        """
-        if self.version < Version("6.8.0"):
-            return None
+    def _compute_extension_arch(self, os_segment: str) -> str:
+        """Normalize the arch segment for extension repositories."""
         arch = self.arch
+        # android -> qt{major}_{version}_{abi}, whichever host was named
+        if arch.startswith("android"):
+            arch = "qt{}_{}_{}".format(self.version.major, self._version_str(), arch.replace("android_", "", 1))
         # windows -> strip win64_ and _cross_compiled
-        if self.os_name == "windows":
+        elif self.os_name == "windows":
             arch = arch.replace("win64_", "", 1).replace("_cross_compiled", "", 1)
         # windows_arm64 -> strip win64_
         elif self.os_name == "windows_arm64":
@@ -515,26 +495,19 @@ class QtArchives:
         # linux_arm64 -> arm64
         elif self.os_name == "linux_arm64":
             arch = "arm64"
-        # all_os + android -> qt{major}_{version}_{abi}
-        elif self.os_name == "all_os":
-            if arch.startswith("android"):
-                arch = "qt{}_{}_{}".format(self.version.major, self._version_str(), arch.replace("android_", "", 1))
         return arch
 
     def _collect_extension_update_xmls(self, os_segment: str) -> List[UpdateXmls]:
-        """Collect UpdateXmls entries for known extensions for Qt >= 6.8.
+        """Collect UpdateXmls entries for known extensions.
 
         This function is resilient to missing extensions and can be easily
         extended by adding new names to the extensions list.
         """
         results: List[UpdateXmls] = []
         arch = self._compute_extension_arch(os_segment)
-        if arch is None:
-            return results
-        known = QtRepoProperty.known_extensions(self.version)
-        for ext, threshold in known.items():
+        for ext, threshold in KNOWN_EXTENSIONS.items():
             root = posixpath.join("online/qtsdkrepository", os_segment, "extensions", ext, self._version_str())
-            if threshold is not None and self.version >= threshold:
+            if self.version >= threshold:
                 explicitly_requested = ext in self._extension_versions or ext in self.mod_list
                 if not explicitly_requested and not self.all_extra:
                     continue
@@ -615,12 +588,14 @@ class QtArchives:
         else:
             package_updates = update_xml.get_from(self.arch, self.is_include_base_package, target_packages)
         for packageupdate in package_updates:
+            module = self._module_of(packageupdate, target_packages)
             if not self.all_extra:
                 target_packages.remove_module_for_package(packageupdate.effective_name)
             should_filter_archives: bool = bool(self.subarchives) and self.should_filter_archives(
                 packageupdate.effective_name
             )
 
+            archives_of_package: List[QtPackage] = []
             for archive, archive_install_path in zip_longest(
                 packageupdate.downloadable_archives, packageupdate.archive_install_paths, fillvalue=""
             ):
@@ -628,14 +603,14 @@ class QtArchives:
                 if should_filter_archives and self.subarchives is not None and archive_name not in self.subarchives:
                     continue
                 archive_path = posixpath.join(
-                    # online/qtsdkrepository/linux_x64/desktop/qt5_5150/
+                    # online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/
                     os_target_folder,
-                    # qt.qt5.5150.gcc_64/
+                    # qt.qt6.6121.linux_gcc_64/
                     packageupdate.name,
-                    # 5.15.0-0-202005140804qtbase-Linux-RHEL_7_6-GCC-Linux-RHEL_7_6-X86_64.7z
+                    # 6.12.1-0-202611180427qtbase-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
                     packageupdate.full_version + archive,
                 )
-                self.archives.append(
+                archives_of_package.append(
                     QtPackage(
                         name=archive_name,
                         base_url=base_url,
@@ -644,8 +619,33 @@ class QtArchives:
                         archive_install_path=archive_install_path,
                         package_desc=packageupdate.description,
                         pkg_update_name=packageupdate.name,
+                        module=module,
                     )
                 )
+            for qt_package in archives_of_package:
+                qt_package.archives_of_package = len(archives_of_package)
+            self.archives.extend(archives_of_package)
+
+    def _module_of(self, packageupdate: PackageUpdate, target_packages: ModuleToPackage) -> str:
+        """Returns the add-on module that a package is, as `--modules` and `list-qt --modules`
+        name it, and an empty name for Qt itself. An extension is named without its version,
+        qtpdf and not qtpdf@6.12.1, however it was asked for. With `--modules all` nobody named
+        the module, so its name is read from the package's: qtmultimedia from
+        qt.qt6.6120.addons.qtmultimedia.linux_gcc_arm64, and qt3d.debug_information from
+        qt.qt6.6120.addons.qt3d.debug_information.linux_gcc_arm64."""
+        module = target_packages.module_of(packageupdate.effective_name)
+        if module is not None:
+            return "" if module == self._base_module_name() else module.split("@", 1)[0]
+        if packageupdate.is_base_package():
+            return ""
+        words = packageupdate.effective_name.split(".")[:-1]
+        if len(words) > 1 and words[0] == "extensions":
+            return words[1]
+        if self._version_str() in words:
+            words = words[words.index(self._version_str()) + 1 :]
+        if words and words[0] == "addons":
+            words = words[1:]
+        return ".".join(words)
 
     def _parse_update_xmls(self, update_xmls: list[UpdateXmls], target_packages: Optional[ModuleToPackage]) -> None:
         if not target_packages:
@@ -687,6 +687,60 @@ class QtArchives:
         :rtype: TargetConfig object
         """
         return TargetConfig(str(self.version), self.target, self.arch, self.os_name)
+
+
+class DocArchives(QtArchives):
+    """Holds the archives of a Qt version's documentation: those of Qt itself, and those of the
+    add-on modules named."""
+
+    def __init__(
+        self,
+        version_str: str,
+        base: str,
+        subarchives: Optional[Iterable[str]] = None,
+        modules: Optional[Iterable[str]] = None,
+        all_extra: bool = False,
+        timeout=(5, 5),
+    ):
+        # Qt keeps the documentation once for every host, beside its sources
+        super().__init__(
+            "all_os",
+            ArchiveId.DOC_TARGET,
+            version_str,
+            arch="doc",
+            base=base,
+            subarchives=subarchives,
+            modules=modules,
+            all_extra=all_extra,
+            timeout=timeout,
+        )
+
+    def _base_module_name(self) -> str:
+        return "doc"
+
+    def _module_name_suffix(self, module: str) -> str:
+        return f"doc.{module}"
+
+    def _module_of(self, packageupdate: PackageUpdate, target_packages: ModuleToPackage) -> str:
+        """Returns the add-on module whose documentation a package is, and an empty name for
+        the documentation of Qt itself."""
+        prefix = f"qt.qt{self.version.major}.{self._version_str()}.doc."
+        name = packageupdate.effective_name
+        return name[len(prefix) :] if name.startswith(prefix) else ""
+
+    def _get_archives(self):
+        name = f"qt{self.version.major}_{self._version_str()}_{QtRepoProperty.doc_extension()}"
+        self._get_archives_base(name)
+
+    def _collect_extension_update_xmls(self, os_segment: str) -> List[UpdateXmls]:
+        return []  # The extensions keep no documentation of their own beside it
+
+    def handle_missing_updates_xml(self, e: ArchiveDownloadError):
+        msg = f"Failed to locate XML data for the documentation of Qt version '{self.version}'."
+        raise ArchiveListError(msg) from e
+
+    def help_msg(self, missing_modules: Optional[List[str]] = None) -> List[str]:
+        return [f"Please use 'aqt list-doc {self.version} --modules' to show the modules that have documentation."]
 
 
 class QtCreatorArchives:

@@ -1,10 +1,12 @@
 import errno
 import hashlib
+import json
 import logging
 import os
 import posixpath
 import re
 import shutil
+import stat
 import sys
 import tarfile
 import textwrap
@@ -20,9 +22,10 @@ import py7zr
 import pytest
 
 from aqt.archives import QtPackage
-from aqt.exceptions import ArchiveDownloadError, ArchiveExtractionError
+from aqt.exceptions import ArchiveDownloadError, ArchiveExtractionError, CliInputError
 from aqt.helper import Settings
-from aqt.installer import SEVENZIP_SIGNATURE, Cli, installer
+from aqt.installer import SEVENZIP_SIGNATURE, Cli, installed_qt, installer, uninstall_qt
+from aqt.metadata import QtRepoProperty
 
 
 class MockMultiprocessingContext:
@@ -185,8 +188,7 @@ class MockArchive:
                 with pushd(temp_path):
                     write_to_archive(archive, ".", None)
             else:
-                archive_name = "5.9" if self.version == "5.9.0" else self.version
-                write_to_archive(archive, temp_path, arcname=archive_name)
+                write_to_archive(archive, temp_path, arcname=self.version)
 
 
 def make_mock_geturl_download_archive(
@@ -319,19 +321,15 @@ def disable_multiprocessing(monkeypatch):
 
 
 def qtcharts_module(ver: str, arch: str) -> MockArchive:
-    addons = "addons." if ver[0] == "6" else ""
-    prefix = "qt" if ver.startswith("5.9.") else f"qt.qt{ver[0]}"
     os_name = {
         "linux_gcc_64": "linux",
         "gcc_64": "linux",
         "linux_gcc_arm64": "linux",
-        "wasm_singlethread": "windows",  # Keep windows for wasm
-        "wasm_multithread": "windows",
     }.get(arch, "windows")
 
     return MockArchive(
         filename_7z=f"qtcharts-{os_name}-{arch}.7z",  # Use os_name lookup
-        update_xml_name=f"{prefix}.{ver.replace('.', '')}.{addons}qtcharts.{arch}",
+        update_xml_name=f"qt.qt6.{ver.replace('.', '')}.addons.qtcharts.{arch}",
         version=ver,
         contents=(
             PatchedFile(
@@ -356,18 +354,14 @@ def qtcharts_module(ver: str, arch: str) -> MockArchive:
 
 
 def qtpositioning_module(ver: str, arch: str) -> MockArchive:
-    addons = "addons." if ver[0] == "6" else ""
-    prefix = "qt" if ver.startswith("5.9.") else f"qt.qt{ver[0]}"
     os_name = {
         "linux_gcc_64": "linux",
         "gcc_64": "linux",
         "linux_gcc_arm64": "linux",
-        "wasm_singlethread": "windows",  # Keep windows for wasm
-        "wasm_multithread": "windows",
     }.get(arch, "windows")
     return MockArchive(
         filename_7z=f"qtlocation-{os_name}-{arch}.7z",  # Use os_name lookup
-        update_xml_name=f"{prefix}.{ver.replace('.', '')}.{addons}qtpositioning.{arch}",
+        update_xml_name=f"qt.qt6.{ver.replace('.', '')}.addons.qtpositioning.{arch}",
         version=ver,
         contents=(
             PatchedFile(
@@ -391,24 +385,6 @@ def qtpositioning_module(ver: str, arch: str) -> MockArchive:
     )
 
 
-def plain_qtbase_archive(update_xml_name: str, arch: str, host: str = "windows", should_install: bool = True) -> MockArchive:
-    return MockArchive(
-        filename_7z=f"qtbase-{host}-{arch}.7z",
-        update_xml_name=update_xml_name,
-        contents=(
-            PatchedFile(
-                filename="mkspecs/qconfig.pri",
-                unpatched_content="... blah blah blah ...\n"
-                "QT_EDITION = Not OpenSource\n"
-                "QT_LICHECK = Not Empty\n"
-                "... blah blah blah ...\n",
-                patched_content="... blah blah blah ...\nQT_EDITION = OpenSource\nQT_LICHECK =\n... blah blah blah ...\n",
-            ),
-        ),
-        should_install=should_install,
-    )
-
-
 def plain_qt6base_archive(
     update_xml_name: str, arch: str, host: str = "windows", should_install: bool = True
 ) -> MockArchive:
@@ -420,29 +396,65 @@ def plain_qt6base_archive(
     )
 
 
+def host_tool_scripts(version: str, desktop_arch_dir: str, windows: bool) -> Tuple[PatchedFile, ...]:
+    """The scripts of a cross-compiled Qt that run the tools of the desktop Qt in `desktop_arch_dir`"""
+    sep, suffix = ("\\", ".bat") if windows else ("/", "")
+    return tuple(
+        PatchedFile(
+            filename=f"bin/{script}{suffix}",
+            unpatched_content="... blah blah blah ...\n"
+            "/home/qt/work/install/bin\n"
+            "/Users/qt/work/install/bin\n"
+            "... blah blah blah ...\n",
+            patched_content="... blah blah blah ...\n"
+            + f"{{base_dir}}{sep}{version}{sep}{desktop_arch_dir}{sep}bin\n" * 2
+            + "... blah blah blah ...\n",
+        )
+        for script in ("qmake", "qtpaths", "qmake6", "qtpaths6")
+    )
+
+
+def patching_host_tool_scripts(version: str, arch_dir: str, windows: bool) -> str:
+    """The lines that patching the scripts of `host_tool_scripts()` logs"""
+    suffix = r"\.bat" if windows else ""
+    return "".join(
+        rf"INFO    : Patching .*{re.escape(version)}[/\\]{arch_dir}[/\\]bin[/\\]{script}{suffix}\n"
+        for script in ("qmake", "qtpaths", "qmake6", "qtpaths6")
+    )
+
+
+# A wasm build is the same for every host, so its desktop Qt is the one of the host the tests run on
+WASM_HOST = Cli._get_effective_os_name("all_os")
+WASM_DESKTOP_ARCH, WASM_DESKTOP_ARCH_DIR = {
+    "linux": ("linux_gcc_64", "gcc_64"),
+    "mac": ("clang_64", "macos"),
+    "windows": ("win64_mingw1234", "mingw1234_64"),
+}[WASM_HOST]
+
+
 @pytest.mark.parametrize(
     "cmd, host, target, version, arch, arch_dir, updates_url, archives, expect_out",
     (
         (  # Mixing --modules with --archives
-            "install-qt windows desktop 5.14.0 win32_mingw73 -m qtcharts --archives qtbase".split(),
+            "install-qt windows desktop 6.8.3 win64_mingw -m qtcharts --archives qtbase".split(),
             "windows",
             "desktop",
-            "5.14.0",
-            {"std": "win32_mingw73"},
-            {"std": "mingw73_32"},
-            {"std": "windows_x86/desktop/qt5_5140/Updates.xml"},
+            "6.8.3",
+            {"std": "win64_mingw"},
+            {"std": "mingw_64"},
+            {"std": "windows_x86/desktop/qt6_683/qt6_683/Updates.xml"},
             {
                 "std": [
-                    plain_qtbase_archive("qt.qt5.5140.win32_mingw73", "win32_mingw73"),
+                    plain_qt6base_archive("qt.qt6.683.win64_mingw", "win64_mingw"),
                     MockArchive(
-                        filename_7z="qtcharts-windows-win32_mingw73.7z",
-                        update_xml_name="qt.qt5.5140.qtcharts.win32_mingw73",
+                        filename_7z="qtcharts-windows-win64_mingw.7z",
+                        update_xml_name="qt.qt6.683.addons.qtcharts.win64_mingw",
                         contents=(PatchedFile(filename="lib/qtcharts.h", unpatched_content="... charts ...\n"),),
                         should_install=True,
                     ),
                     MockArchive(
-                        filename_7z="qtlottie-windows-win32_mingw73.7z",
-                        update_xml_name="qt.qt5.5140.qtlottie.win32_mingw73",
+                        filename_7z="qtlottie-windows-win64_mingw.7z",
+                        update_xml_name="qt.qt6.683.addons.qtlottie.win64_mingw",
                         contents=(PatchedFile(filename="lib/qtlottie.h", unpatched_content="... lottie ...\n"),),
                         should_install=False,
                     ),
@@ -451,154 +463,128 @@ def plain_qt6base_archive(
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-windows-win32_mingw73.7z in .*\n"
+                r"Finished installation of qtbase-windows-win64_mingw.7z in .*\n"
                 r"INFO    : Downloading qtcharts...\n"
-                r"Finished installation of qtcharts-windows-win32_mingw73.7z in .*\n"
+                r"Finished installation of qtcharts-windows-win64_mingw.7z in .*\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
-        (
-            "install-qt windows desktop 5.9.0 win32_mingw53".split(),
-            "windows",
+        (  # The default architecture; a desktop Qt's qmake is left as it is
+            "install-qt linux desktop 6.8.3".split(),
+            "linux",
             "desktop",
-            "5.9.0",
-            {"std": "win32_mingw53"},
-            {"std": "mingw53_32"},
-            {"std": "windows_x86/desktop/qt5_59/Updates.xml"},
-            {"std": [plain_qtbase_archive("qt.59.win32_mingw53", "win32_mingw53")]},
-            re.compile(
-                r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
-                r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-windows-win32_mingw53.7z in .*\n"
-                r"INFO    : Finished installation\n"
-                r"INFO    : Time elapsed: .* second"
-            ),
-        ),
-        (
-            "install-qt windows desktop 5.14.0 win32_mingw73".split(),
-            "windows",
-            "desktop",
-            "5.14.0",
-            {"std": "win32_mingw73"},
-            {"std": "mingw73_32"},
-            {"std": "windows_x86/desktop/qt5_5140/Updates.xml"},
-            {"std": [plain_qtbase_archive("qt.qt5.5140.win32_mingw73", "win32_mingw73")]},
-            re.compile(
-                r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
-                r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-windows-win32_mingw73.7z in .*\n"
-                r"INFO    : Finished installation\n"
-                r"INFO    : Time elapsed: .* second"
-            ),
-        ),
-        (
-            "install-qt windows desktop 5.14.0 win64_mingw73 -m qtcharts".split(),
-            "windows",
-            "desktop",
-            "5.14.0",
-            {"std": "win64_mingw73"},
-            {"std": "mingw73_64"},
-            {"std": "windows_x86/desktop/qt5_5140/Updates.xml"},
+            "6.8.3",
+            {"std": "linux_gcc_64"},
+            {"std": "gcc_64"},
+            {"std": "linux_x64/desktop/qt6_683/qt6_683/Updates.xml"},
             {
                 "std": [
-                    plain_qtbase_archive("qt.qt5.5140.win64_mingw73", "win64_mingw73"),
-                    qtcharts_module("5.14.0", "win64_mingw73"),
+                    MockArchive(
+                        filename_7z="qtbase-linux-linux_gcc_64.7z",
+                        update_xml_name="qt.qt6.683.linux_gcc_64",
+                        contents=(
+                            PatchedFile(
+                                filename="bin/qmake",
+                                unpatched_content="... blah blah blah ...\n"
+                                "/home/qt/work/install/bin\n"
+                                "... blah blah blah ...\n",
+                            ),
+                        ),
+                    ),
                 ]
             },
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-windows-win64_mingw73.7z in .*\n"
-                r"INFO    : Downloading qtcharts...\n"
-                r"Finished installation of qtcharts-windows-win64_mingw73.7z in .*\n"
+                r"Finished installation of qtbase-linux-linux_gcc_64.7z in .*\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
-            "install-qt windows desktop 6.2.0 win64_mingw73 -m qtpositioning --noarchives".split(),
+            "install-qt windows desktop 6.9.0 win64_mingw -m qtpositioning --noarchives".split(),
             "windows",
             "desktop",
-            "6.2.0",
-            {"std": "win64_mingw73"},
-            {"std": "mingw73_64"},
-            {"std": "windows_x86/desktop/qt6_620/Updates.xml"},
+            "6.9.0",
+            {"std": "win64_mingw"},
+            {"std": "mingw_64"},
+            {"std": "windows_x86/desktop/qt6_690/qt6_690/Updates.xml"},
             {
                 "std": [
-                    plain_qt6base_archive("qt.qt6.620.win64_mingw73", "win64_mingw73", should_install=False),
-                    qtpositioning_module("6.2.0", "win64_mingw73"),
+                    plain_qt6base_archive("qt.qt6.690.win64_mingw", "win64_mingw", should_install=False),
+                    qtpositioning_module("6.9.0", "win64_mingw"),
                 ]
             },
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"INFO    : Downloading qtlocation...\n"
-                r"Finished installation of qtlocation-windows-win64_mingw73.7z in .*\n"
+                r"Finished installation of qtlocation-windows-win64_mingw.7z in .*\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
-            "install-qt windows desktop 6.1.0 win64_mingw81 -m qtcharts".split(),
+            "install-qt windows desktop 6.9.0 win64_msvc2022_64 -m qtcharts".split(),
             "windows",
             "desktop",
-            "6.1.0",
-            {"std": "win64_mingw81"},
-            {"std": "mingw81_64"},
-            {"std": "windows_x86/desktop/qt6_610/Updates.xml"},
+            "6.9.0",
+            {"std": "win64_msvc2022_64"},
+            {"std": "msvc2022_64"},
+            {"std": "windows_x86/desktop/qt6_690/qt6_690/Updates.xml"},
             {
                 "std": [
-                    plain_qt6base_archive("qt.qt6.610.win64_mingw81", "win64_mingw81"),
-                    qtcharts_module("6.1.0", "win64_mingw81"),
+                    plain_qt6base_archive("qt.qt6.690.win64_msvc2022_64", "win64_msvc2022_64"),
+                    qtcharts_module("6.9.0", "win64_msvc2022_64"),
                 ]
             },
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-windows-win64_mingw81.7z in .*\n"
+                r"Finished installation of qtbase-windows-win64_msvc2022_64.7z in .*\n"
                 r"INFO    : Downloading qtcharts...\n"
-                r"Finished installation of qtcharts-windows-win64_mingw81.7z in .*\n"
+                r"Finished installation of qtcharts-windows-win64_msvc2022_64.7z in .*\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (  # Duplicates in the modules list
-            "install-qt windows desktop 6.1.0 win64_mingw81 -m qtcharts qtcharts qtcharts".split(),
+            "install-qt windows desktop 6.9.0 win64_msvc2022_64 -m qtcharts qtcharts qtcharts".split(),
             "windows",
             "desktop",
-            "6.1.0",
-            {"std": "win64_mingw81"},
-            {"std": "mingw81_64"},
-            {"std": "windows_x86/desktop/qt6_610/Updates.xml"},
+            "6.9.0",
+            {"std": "win64_msvc2022_64"},
+            {"std": "msvc2022_64"},
+            {"std": "windows_x86/desktop/qt6_690/qt6_690/Updates.xml"},
             {
                 "std": [
-                    plain_qt6base_archive("qt.qt6.610.win64_mingw81", "win64_mingw81"),
-                    qtcharts_module("6.1.0", "win64_mingw81"),
+                    plain_qt6base_archive("qt.qt6.690.win64_msvc2022_64", "win64_msvc2022_64"),
+                    qtcharts_module("6.9.0", "win64_msvc2022_64"),
                 ]
             },
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-windows-win64_mingw81.7z in .*\n"
+                r"Finished installation of qtbase-windows-win64_msvc2022_64.7z in .*\n"
                 r"INFO    : Downloading qtcharts...\n"
-                r"Finished installation of qtcharts-windows-win64_mingw81.7z in .*\n"
+                r"Finished installation of qtcharts-windows-win64_msvc2022_64.7z in .*\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
-            "install-qt windows android 6.1.0 android_armv7".split(),
+            "install-qt windows android 6.8.3 android_armv7".split(),
             "windows",
             "android",
-            "6.1.0",
+            "6.8.3",
             {"std": "android_armv7"},
             {"std": "android_armv7"},
-            {"std": "windows_x86/android/qt6_610_armv7/Updates.xml"},
+            {"std": "all_os/android/qt6_683/qt6_683_armv7/Updates.xml"},
             {
                 "std": [
                     MockArchive(
                         filename_7z="qtbase-windows-android_armv7.7z",
-                        update_xml_name="qt.qt6.610.android_armv7",
+                        update_xml_name="qt.qt6.683.android_armv7",
                         contents=(
                             # Qt 6 non-desktop should patch qmake script and target_qt.conf
                             PatchedFile(
@@ -606,19 +592,11 @@ def plain_qt6base_archive(
                                 unpatched_content="Prefix=/Users/qt/work/install/target\n"
                                 "HostPrefix=../../\n"
                                 "HostData=target\n",
-                                patched_content="Prefix={base_dir}{sep}6.1.0{sep}android_armv7{sep}target\n"
+                                patched_content="Prefix={base_dir}{sep}6.8.3{sep}android_armv7{sep}target\n"
                                 "HostPrefix=../../mingw1234_64\n"
                                 "HostData=../android_armv7\n",
                             ),
-                            PatchedFile(
-                                filename="bin/qmake.bat",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/Users/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}\\6.1.0\\mingw1234_64\\bin\n"
-                                "... blah blah blah ...\n",
-                            ),
+                            *host_tool_scripts("6.8.3", "mingw1234_64", windows=True),
                         ),
                     ),
                 ]
@@ -627,77 +605,69 @@ def plain_qt6base_archive(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"WARNING : You are installing the android version of Qt, which requires that the desktop version of "
                 r"Qt is also installed. You can install it with the following command:\n"
-                r"          `aqt install-qt windows desktop 6.1.0 win64_mingw1234`\n"
+                r"          `aqt install-qt windows desktop 6\.8\.3 win64_mingw1234`\n"
                 r"INFO    : Downloading qtbase...\n"
                 r"Finished installation of qtbase-windows-android_armv7.7z in .*\n"
-                r"INFO    : Patching .*6\.1\.0[/\\]android_armv7[/\\]bin[/\\]qmake.bat\n"
-                r"INFO    : Patching .*6\.1\.0[/\\]android_armv7[/\\]bin[/\\]target_qt.conf\n"
+                + patching_host_tool_scripts("6.8.3", "android_armv7", windows=True)
+                + r"INFO    : Patching .*6\.8\.3[/\\]android_armv7[/\\]bin[/\\]target_qt.conf\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
             # --host-folder names the desktop Qt, so no MinGW build is looked for or guessed
-            "install-qt windows android 6.1.0 android_armv7 --host-folder msvc2019_64".split(),
+            "install-qt windows android 6.8.3 android_armv7 --host-folder msvc2022_64".split(),
             "windows",
             "android",
-            "6.1.0",
+            "6.8.3",
             {"std": "android_armv7"},
             {"std": "android_armv7"},
-            {"std": "windows_x86/android/qt6_610_armv7/Updates.xml"},
+            {"std": "all_os/android/qt6_683/qt6_683_armv7/Updates.xml"},
             {
                 "std": [
                     MockArchive(
                         filename_7z="qtbase-windows-android_armv7.7z",
-                        update_xml_name="qt.qt6.610.android_armv7",
+                        update_xml_name="qt.qt6.683.android_armv7",
                         contents=(
                             PatchedFile(
                                 filename="bin/target_qt.conf",
                                 unpatched_content="Prefix=/Users/qt/work/install/target\n"
                                 "HostPrefix=../../\n"
                                 "HostData=target\n",
-                                patched_content="Prefix={base_dir}{sep}6.1.0{sep}android_armv7{sep}target\n"
-                                "HostPrefix=../../msvc2019_64\n"
+                                patched_content="Prefix={base_dir}{sep}6.8.3{sep}android_armv7{sep}target\n"
+                                "HostPrefix=../../msvc2022_64\n"
                                 "HostData=../android_armv7\n",
                             ),
-                            PatchedFile(
-                                filename="bin/qmake.bat",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/Users/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}\\6.1.0\\msvc2019_64\\bin\n"
-                                "... blah blah blah ...\n",
-                            ),
+                            *host_tool_scripts("6.8.3", "msvc2022_64", windows=True),
                         ),
                     ),
                 ]
             },
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
-                r"WARNING : The desktop Qt that `--host-folder` names is not installed at .*msvc2019_64; "
+                r"WARNING : The desktop Qt that `--host-folder` names is not installed at .*msvc2022_64; "
                 r"install it before using this Qt\.\n"
                 r"INFO    : Downloading qtbase...\n"
                 r"Finished installation of qtbase-windows-android_armv7.7z in .*\n"
-                r"INFO    : Patching .*6\.1\.0[/\\]android_armv7[/\\]bin[/\\]qmake.bat\n"
-                r"INFO    : Patching .*6\.1\.0[/\\]android_armv7[/\\]bin[/\\]target_qt.conf\n"
+                + patching_host_tool_scripts("6.8.3", "android_armv7", windows=True)
+                + r"INFO    : Patching .*6\.8\.3[/\\]android_armv7[/\\]bin[/\\]target_qt.conf\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
-            "install-qt linux android 6.4.1 android_arm64_v8a".split(),
+            "install-qt linux android 6.8.3 android_arm64_v8a".split(),
             "linux",
             "android",
-            "6.4.1",
+            "6.8.3",
             {"std": "android_arm64_v8a"},
             {"std": "android_arm64_v8a"},
-            {"std": "linux_x64/android/qt6_641_arm64_v8a/Updates.xml"},
+            {"std": "all_os/android/qt6_683/qt6_683_arm64_v8a/Updates.xml"},
             {
                 "std": [
                     MockArchive(
                         filename_7z="qtbase-MacOS-MacOS_12-Clang-Android-Android_ANY-ARM64.7z",
-                        update_xml_name="qt.qt6.641.android_arm64_v8a",
+                        update_xml_name="qt.qt6.683.android_arm64_v8a",
                         contents=(
                             # Qt 6 non-desktop should patch qmake script and target_qt.conf
                             PatchedFile(
@@ -716,34 +686,13 @@ def plain_qt6base_archive(
                                 "HostData=target\n"
                                 "HostLibraryExecutables=./bin\n"
                                 "HostLibraryExecutables=./libexec\n",
-                                patched_content="Prefix={base_dir}{sep}6.4.1{sep}android_arm64_v8a{sep}target\n"
+                                patched_content="Prefix={base_dir}{sep}6.8.3{sep}android_arm64_v8a{sep}target\n"
                                 "HostPrefix=../../gcc_64\n"
                                 "HostData=../android_arm64_v8a\n"
                                 "HostLibraryExecutables=./libexec\n"
                                 "HostLibraryExecutables=./libexec\n",
                             ),
-                            PatchedFile(
-                                filename="bin/qmake",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/home/qt/work/install/bin\n"
-                                "/Users/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}/6.4.1/gcc_64/bin\n"
-                                "{base_dir}/6.4.1/gcc_64/bin\n"
-                                "... blah blah blah ...\n",
-                            ),
-                            PatchedFile(
-                                filename="bin/qtpaths",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/home/qt/work/install/bin\n"
-                                "/Users/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}/6.4.1/gcc_64/bin\n"
-                                "{base_dir}/6.4.1/gcc_64/bin\n"
-                                "... blah blah blah ...\n",
-                            ),
+                            *host_tool_scripts("6.8.3", "gcc_64", windows=False),
                         ),
                     ),
                 ]
@@ -752,89 +701,28 @@ def plain_qt6base_archive(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"WARNING : You are installing the android version of Qt, which requires that the desktop version of "
                 r"Qt is also installed. You can install it with the following command:\n"
-                r"          `aqt install-qt linux desktop 6\.4\.1 gcc_64`\n"
+                r"          `aqt install-qt linux desktop 6\.8\.3 linux_gcc_64`\n"
                 r"INFO    : Downloading qtbase\.\.\.\n"
                 r"Finished installation of qtbase-MacOS-MacOS_12-Clang-Android-Android_ANY-ARM64\.7z in .*\n"
-                r"INFO    : Patching .*6\.4\.1[/\\]android_arm64_v8a[/\\]bin[/\\]qmake\n"
-                r"INFO    : Patching .*6\.4\.1[/\\]android_arm64_v8a[/\\]bin[/\\]qtpaths\n"
-                r"INFO    : Patching .*6\.4\.1[/\\]android_arm64_v8a[/\\]bin[/\\]target_qt.conf\n"
+                + patching_host_tool_scripts("6.8.3", "android_arm64_v8a", windows=False)
+                + r"INFO    : Patching .*6\.8\.3[/\\]android_arm64_v8a[/\\]bin[/\\]target_qt.conf\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
-            "install-qt linux android 6.3.0 android_arm64_v8a".split(),
-            "linux",
-            "android",
-            "6.3.0",
-            {"std": "android_arm64_v8a"},
-            {"std": "android_arm64_v8a"},
-            {"std": "linux_x64/android/qt6_630_arm64_v8a/Updates.xml"},
-            {
-                "std": [
-                    MockArchive(
-                        filename_7z="qtbase-linux-android_arm64_v8a.7z",
-                        update_xml_name="qt.qt6.630.android_arm64_v8a",
-                        contents=(
-                            # Qt 6 non-desktop should patch qmake script and target_qt.conf
-                            PatchedFile(
-                                filename="bin/target_qt.conf",
-                                unpatched_content="Prefix=/home/qt/work/install/target\n"
-                                "HostPrefix=../../\n"
-                                "HostData=target\n",
-                                patched_content="Prefix={base_dir}{sep}6.3.0{sep}android_arm64_v8a{sep}target\n"
-                                "HostPrefix=../../gcc_64\n"
-                                "HostData=../android_arm64_v8a\n",
-                            ),
-                            PatchedFile(
-                                filename="bin/qmake",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/home/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}/6.3.0/gcc_64/bin\n"
-                                "... blah blah blah ...\n",
-                            ),
-                            PatchedFile(
-                                filename="bin/qtpaths",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/home/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}/6.3.0/gcc_64/bin\n"
-                                "... blah blah blah ...\n",
-                            ),
-                        ),
-                    ),
-                ]
-            },
-            re.compile(
-                r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
-                r"WARNING : You are installing the android version of Qt, which requires that the desktop version of "
-                r"Qt is also installed. You can install it with the following command:\n"
-                r"          `aqt install-qt linux desktop 6\.3\.0 gcc_64`\n"
-                r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-linux-android_arm64_v8a.7z in .*\n"
-                r"INFO    : Patching .*6\.3\.0[/\\]android_arm64_v8a[/\\]bin[/\\]qmake\n"
-                r"INFO    : Patching .*6\.3\.0[/\\]android_arm64_v8a[/\\]bin[/\\]qtpaths\n"
-                r"INFO    : Patching .*6\.3\.0[/\\]android_arm64_v8a[/\\]bin[/\\]target_qt.conf\n"
-                r"INFO    : Finished installation\n"
-                r"INFO    : Time elapsed: .* second"
-            ),
-        ),
-        (
-            "install-qt mac ios 6.1.2".split(),
+            "install-qt mac ios 6.8.3".split(),
             "mac",
             "ios",
-            "6.1.2",
+            "6.8.3",
             {"std": "ios"},
             {"std": "ios"},
-            {"std": "mac_x64/ios/qt6_612/Updates.xml"},
+            {"std": "mac_x64/ios/qt6_683/qt6_683/Updates.xml"},
             {
                 "std": [
                     MockArchive(
                         filename_7z="qtbase-mac-ios.7z",
-                        update_xml_name="qt.qt6.612.ios",
+                        update_xml_name="qt.qt6.683.ios",
                         contents=(
                             # Qt 6 non-desktop should patch qmake script and target_qt.conf
                             PatchedFile(
@@ -842,19 +730,11 @@ def plain_qt6base_archive(
                                 unpatched_content="Prefix=/Users/qt/work/install/target\n"
                                 "HostPrefix=../../\n"
                                 "HostData=target\n",
-                                patched_content="Prefix={base_dir}{sep}6.1.2{sep}ios{sep}target\n"
+                                patched_content="Prefix={base_dir}{sep}6.8.3{sep}ios{sep}target\n"
                                 "HostPrefix=../../macos\n"
                                 "HostData=../ios\n",
                             ),
-                            PatchedFile(
-                                filename="bin/qmake",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/Users/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}/6.1.2/macos/bin\n"
-                                "... blah blah blah ...\n",
-                            ),
+                            *host_tool_scripts("6.8.3", "macos", windows=False),
                         ),
                     ),
                 ]
@@ -863,57 +743,39 @@ def plain_qt6base_archive(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"WARNING : You are installing the ios version of Qt, which requires that the desktop version of Qt is "
                 r"also installed. You can install it with the following command:\n"
-                r"          `aqt install-qt mac desktop 6\.1\.2 clang_64`\n"
+                r"          `aqt install-qt mac desktop 6\.8\.3 clang_64`\n"
                 r"INFO    : Downloading qtbase...\n"
                 r"Finished installation of qtbase-mac-ios.7z in .*\n"
-                r"INFO    : Patching .*6\.1\.2[/\\]ios[/\\]bin[/\\]qmake\n"
-                r"INFO    : Patching .*6\.1\.2[/\\]ios[/\\]bin[/\\]target_qt.conf\n"
+                + patching_host_tool_scripts("6.8.3", "ios", windows=False)
+                + r"INFO    : Patching .*6\.8\.3[/\\]ios[/\\]bin[/\\]target_qt.conf\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
-            "install-qt windows desktop 6.2.4 wasm_32".split(),
-            "windows",
-            "desktop",
-            "6.2.4",
-            {"std": "wasm_32"},
-            {"std": "wasm_32"},
-            {"std": "windows_x86/desktop/qt6_624_wasm/Updates.xml"},
+            "install-qt all_os wasm 6.8.3 wasm_singlethread".split(),
+            "all_os",
+            "wasm",
+            "6.8.3",
+            {"std": "wasm_singlethread"},
+            {"std": "wasm_singlethread"},
+            {"std": "all_os/wasm/qt6_683/qt6_683_wasm_singlethread/Updates.xml"},
             {
                 "std": [
                     MockArchive(
-                        filename_7z="qtbase-windows-wasm_32.7z",
-                        update_xml_name="qt.qt6.624.wasm_32",
+                        filename_7z="qtbase-all_os-wasm_singlethread.7z",
+                        update_xml_name="qt.qt6.683.wasm_singlethread",
                         contents=(
-                            # Qt 6 non-desktop should patch qmake script and target_qt.conf
                             PatchedFile(
                                 filename="bin/target_qt.conf",
                                 unpatched_content="Prefix=/Users/qt/work/install/target\n"
                                 "HostPrefix=../../\n"
                                 "HostData=target\n",
-                                patched_content="Prefix={base_dir}{sep}6.2.4{sep}wasm_32{sep}target\n"
-                                "HostPrefix=../../mingw1234_64\n"
-                                "HostData=../wasm_32\n",
+                                patched_content="Prefix={base_dir}{sep}6.8.3{sep}wasm_singlethread{sep}target\n"
+                                f"HostPrefix=../../{WASM_DESKTOP_ARCH_DIR}\n"
+                                "HostData=../wasm_singlethread\n",
                             ),
-                            PatchedFile(
-                                filename="bin/qmake.bat",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/Users/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}\\6.2.4\\mingw1234_64\\bin\n"
-                                "... blah blah blah ...\n",
-                            ),
-                            PatchedFile(
-                                filename="bin/qtpaths.bat",
-                                unpatched_content="... blah blah blah ...\n"
-                                "/Users/qt/work/install/bin\n"
-                                "... blah blah blah ...\n",
-                                patched_content="... blah blah blah ...\n"
-                                "{base_dir}\\6.2.4\\mingw1234_64\\bin\n"
-                                "... blah blah blah ...\n",
-                            ),
+                            *host_tool_scripts("6.8.3", WASM_DESKTOP_ARCH_DIR, windows=WASM_HOST == "windows"),
                         ),
                     ),
                 ],
@@ -922,12 +784,11 @@ def plain_qt6base_archive(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
                 r"WARNING : You are installing the Qt6-WASM version of Qt, which requires that the desktop version of "
                 r"Qt is also installed. You can install it with the following command:\n"
-                r"          `aqt install-qt windows desktop 6\.2\.4 win64_mingw1234`\n"
+                rf"          `aqt install-qt {WASM_HOST} desktop 6\.8\.3 {WASM_DESKTOP_ARCH}`\n"
                 r"INFO    : Downloading qtbase...\n"
-                r"Finished installation of qtbase-windows-wasm_32\.7z in .*\n"
-                r"INFO    : Patching .*6\.2\.4[/\\]wasm_32[/\\]bin[/\\]qmake.bat\n"
-                r"INFO    : Patching .*6\.2\.4[/\\]wasm_32[/\\]bin[/\\]qtpaths.bat\n"
-                r"INFO    : Patching .*6\.2\.4[/\\]wasm_32[/\\]bin[/\\]target_qt.conf\n"
+                r"Finished installation of qtbase-all_os-wasm_singlethread\.7z in .*\n"
+                + patching_host_tool_scripts("6.8.3", "wasm_singlethread", windows=WASM_HOST == "windows")
+                + r"INFO    : Patching .*6\.8\.3[/\\]wasm_singlethread[/\\]bin[/\\]target_qt.conf\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
@@ -1257,10 +1118,8 @@ def test_install(
     monkeypatch.setattr("aqt.archives.getUrl", mock_get_url)
     monkeypatch.setattr("aqt.helper.getUrl", mock_get_url)
     monkeypatch.setattr("aqt.installer.downloadBinaryFile", mock_download_archive)
-    monkeypatch.setattr(
-        "aqt.metadata.MetadataFactory.fetch_arches",
-        lambda *args: [{"windows": "win64_mingw1234", "linux": "gcc_64", "mac": "clang_64"}[host]],
-    )
+    # Only a MinGW desktop Qt is chosen from the architectures that the repository has
+    monkeypatch.setattr("aqt.metadata.MetadataFactory.fetch_arches", lambda *args: ["win64_mingw1234"])
 
     with TemporaryDirectory() as output_dir:
         cli = Cli()
@@ -1279,8 +1138,6 @@ def test_install(
 
         for key in arch_dir.keys():
             installed_path = Path(output_dir) / version / arch_dir[key]
-            if version == "5.9.0":
-                installed_path = Path(output_dir) / "5.9" / arch_dir[key]
             assert installed_path.is_dir()
             for archive in archives[key]:
                 if not archive.should_install:
@@ -1300,27 +1157,56 @@ def test_install(
     "cmd, xml_file, expected",
     (
         (
-            "install-qt windows desktop 5.16.0 win32_mingw73",
+            "install-qt windows desktop 6.8.9 win64_mingw",
             None,
-            "ERROR   : Failed to locate XML data for Qt version '5.16.0'.\n"
+            "ERROR   : Failed to locate XML data for Qt version '6.8.9'.\n"
             "==============================Suggested follow-up:==============================\n"
             "* Please use 'aqt list-qt windows desktop' to show versions available.\n",
         ),
         (
-            "install-qt windows desktop 5.15.0 bad_arch",
-            "windows-5150-update.xml",
+            "install-qt windows desktop 6.8.0 bad_arch",
+            "windows-680-update.xml",
             "ERROR   : The packages ['qt_base'] were not found while parsing XML of package information!\n"
             "==============================Suggested follow-up:==============================\n"
-            "* Please use 'aqt list-qt windows desktop --arch 5.15.0' to show architectures available.\n",
+            "* Please use 'aqt list-qt windows desktop --arch 6.8.0' to show architectures available.\n",
         ),
         (
-            "install-qt windows desktop 5.15.0 win32_mingw73 -m nonexistent foo",
-            "windows-5150-update.xml",
+            "install-qt windows desktop 6.8.0 bad_arch -m nonexistent foo",
+            "windows-680-update.xml",
             "ERROR   : The packages ['foo', 'nonexistent', 'qt_base'] were not found"
             " while parsing XML of package information!\n"
             "==============================Suggested follow-up:==============================\n"
-            "* Please use 'aqt list-qt windows desktop --arch 5.15.0' to show architectures available.\n"
-            "* Please use 'aqt list-qt windows desktop --modules 5.15.0 <arch>' to show modules available.\n",
+            "* Please use 'aqt list-qt windows desktop --arch 6.8.0' to show architectures available.\n"
+            "* Please use 'aqt list-qt windows desktop --modules 6.8.0 <arch>' to show modules available.\n",
+        ),
+        (
+            "install-qt windows desktop 6.8.0 win64_mingw -m qtcharts nonexistent foo",
+            "windows-680-update.xml",
+            "ERROR   : The packages ['foo', 'nonexistent'] were not found while parsing XML of package information!\n"
+            "==============================Suggested follow-up:==============================\n"
+            "* Please use 'aqt list-qt windows desktop --modules 6.8.0 <arch>' to show modules available.\n",
+        ),
+        (
+            "install-doc 6.8.1 -m qtcharts nonexistent foo",
+            "all_os-681-src-doc-example-update.xml",
+            "ERROR   : The packages ['foo', 'nonexistent'] were not found while parsing XML of package information!\n"
+            "==============================Suggested follow-up:==============================\n"
+            "* Please use 'aqt list-doc 6.8.1 --modules' to show the modules that have documentation.\n",
+        ),
+        (
+            "install-qt windows desktop 6.7.3 win64_mingw",
+            None,
+            "ERROR   : This aqt installs Qt 6.8.0 and newer; Qt 6.7.3 is older than that.\n",
+        ),
+        (
+            "install-doc 6.7.3",
+            None,
+            "ERROR   : This aqt installs Qt 6.8.0 and newer; Qt 6.7.3 is older than that.\n",
+        ),
+        (
+            "uninstall-qt linux desktop 6.7.3 linux_gcc_64",
+            None,
+            "ERROR   : This aqt installs Qt 6.8.0 and newer; Qt 6.7.3 is older than that.\n",
         ),
     ),
 )
@@ -1328,7 +1214,7 @@ def test_install_nonexistent_archives(monkeypatch, capsys, cmd, xml_file: Option
     xml = (Path(__file__).parent / "data" / xml_file).read_text("utf-8") if xml_file else ""
 
     def mock_get_url(url, *args, **kwargs):
-        if not xml_file:
+        if not xml_file or "/extensions/" in url:
             raise ArchiveDownloadError(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
         return xml
 
@@ -1423,9 +1309,9 @@ def test_install_pool_exception(monkeypatch, capsys, exception, settings_file, e
     def mock_installer_func(*args):
         raise exception
 
-    host, target, ver, arch = "windows", "desktop", "6.1.0", "win64_mingw81"
-    updates_url = "windows_x86/desktop/qt6_610/Updates.xml"
-    archives = [plain_qt6base_archive("qt.qt6.610.win64_mingw81", "win64_mingw81")]
+    host, target, ver, arch = "windows", "desktop", "6.8.3", "win64_mingw"
+    updates_url = "windows_x86/desktop/qt6_683/qt6_683/Updates.xml"
+    archives = [plain_qt6base_archive("qt.qt6.683.win64_mingw", "win64_mingw")]
 
     cmd = ["install-qt", host, target, ver, arch]
     mock_get_url, mock_download_archive = make_mock_geturl_download_archive(
@@ -1446,37 +1332,37 @@ def test_install_pool_exception(monkeypatch, capsys, exception, settings_file, e
     "cmd, host, target, version, arch, arch_dir, base_url, updates_url, archives, expect_out",
     (
         (
-            "install-qt windows desktop 5.12 win32_mingw73".split(),
+            "install-qt windows desktop 6.8 win64_mingw".split(),
             "windows",
             "desktop",
-            "5.12.10",
-            "win32_mingw73",
-            "mingw73_32",
+            "6.8.3",
+            "win64_mingw",
+            "mingw_64",
             "https://www.alt.qt.mirror.com",
-            "windows_x86/desktop/qt5_51210/Updates.xml",
-            [plain_qtbase_archive("qt.qt5.51210.win32_mingw73", "win32_mingw73")],
+            "windows_x86/desktop/qt6_683/qt6_683/Updates.xml",
+            [plain_qt6base_archive("qt.qt6.683.win64_mingw", "win64_mingw")],
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
-                r"INFO    : Resolved spec '5\.12' to 5\.12\.10\n"
+                r"INFO    : Resolved spec '6\.8' to 6\.8\.3\n"
                 r"INFO    : Downloading qtbase\.\.\.\n"
-                r"Finished installation of qtbase-windows-win32_mingw73\.7z in .*\n"
+                r"Finished installation of qtbase-windows-win64_mingw\.7z in .*\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
         ),
         (
-            "install-qt linux_arm64 desktop 6.7 linux_gcc_arm64".split(),
+            "install-qt linux_arm64 desktop 6 linux_gcc_arm64".split(),
             "linux_arm64",
             "desktop",
-            "6.7.0",
+            "6.10.0",
             "linux_gcc_arm64",
             "gcc_arm64",
             "https://www.alt.qt.mirror.com",
-            "linux_arm64/desktop/qt6_670/Updates.xml",
-            [plain_qt6base_archive("qt.qt6.670.linux_gcc_arm64", "linux_gcc_arm64", host="linux_arm64")],
+            "linux_arm64/desktop/qt6_6100/qt6_6100/Updates.xml",
+            [plain_qt6base_archive("qt.qt6.6100.linux_gcc_arm64", "linux_gcc_arm64", host="linux_arm64")],
             re.compile(
                 r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
-                r"INFO    : Resolved spec '6\.7' to 6\.7\.0\n"
+                r"INFO    : Resolved spec '6' to 6\.10\.0\n"
                 r"INFO    : Downloading qtbase\.\.\.\n"
                 r"Finished installation of qtbase-linux_arm64-linux_gcc_arm64\.7z in .*\n"
                 r"INFO    : Finished installation\n"
@@ -1509,7 +1395,7 @@ def test_installer_passes_base_to_metadatafactory(
     )
 
     def mock_get_url(url: str, *args, **kwargs) -> str:
-        # If we are fetching an index.html file, get it from tests/data/
+        # The repository's listing of the versions: the spec picks among those from 6.8.0 on alone
         if host == "linux_arm64":
             repo_dir = "linux_arm64"
         elif host == "windows":
@@ -1517,7 +1403,8 @@ def test_installer_passes_base_to_metadatafactory(
         else:
             repo_dir = f"{host}_x64"
         if url == f"{base_url}/online/qtsdkrepository/{repo_dir}/{target}/":
-            return (Path(__file__).parent / "data" / f"{host}-{target}.html").read_text("utf-8")
+            folders = ("qt5_51210", "qt6_670", "qt6_6100", "qt6_680", "qt6_683", "qt6_690", "qt6_dev", "qt6_683_wasm")
+            return "".join(f'<a href="{folder}/">{folder}/</a>\n' for folder in folders)
 
         # Intercept and check the base url, but only if it's not a hash.
         # Hashes must come from trusted mirrors only.
@@ -1543,6 +1430,111 @@ def test_installer_passes_base_to_metadatafactory(
         sys.stderr.write(err)
 
         assert expect_out.match(err), err
+
+
+def doc_package_update(name: str, archives: List[str]) -> str:
+    extract = "".join(
+        f'<Operation name="Extract"><Argument>@TargetDir@/Docs/Qt-6.8.1</Argument><Argument>{archive}</Argument></Operation>'
+        for archive in archives
+    )
+    return (
+        f"<PackageUpdate><Name>{name}</Name><Version>6.8.1-0-202411221531</Version>"
+        f"<Description>Documentation</Description><DownloadableArchives>{', '.join(archives)}</DownloadableArchives>"
+        f"<Operations>{extract}</Operations></PackageUpdate>"
+    )
+
+
+def test_install_doc(monkeypatch, capsys, tmp_path):
+    folder = f"online/qtsdkrepository/all_os/qt/qt6_681_{QtRepoProperty.doc_extension()}"
+    xml = (
+        "<Updates>"
+        + doc_package_update("qt.qt6.681.doc", ["qtcore-documentation.7z", "qtgui-documentation.7z"])
+        + doc_package_update("qt.qt6.681.doc.qtcharts", ["qtcharts-documentation.7z"])
+        + "</Updates>"
+    )
+    requested: List[str] = []
+
+    def mock_get_url(url: str, *args, **kwargs) -> str:
+        requested.append(url)
+        if url.endswith(f"{folder}/Updates.xml"):
+            return xml
+        if url.endswith(f"{folder}/Updates.xml.sha256"):
+            return f"{hashlib.sha256(xml.encode('utf-8')).hexdigest()} Updates.xml"
+        assert False, f"No mocked url available for '{url}'"
+
+    def mock_download_archive(url: str, out: str, *args):
+        module = Path(out).name.split("-")[0]
+        with py7zr.SevenZipFile(out, "w") as szf:
+            szf.writestr(f"{module} documentation".encode("utf-8"), f"{module}/{module}.index")
+
+    monkeypatch.setattr("aqt.archives.getUrl", mock_get_url)
+    monkeypatch.setattr("aqt.helper.getUrl", mock_get_url)
+    monkeypatch.setattr("aqt.installer.get_hash", lambda *args, **kwargs: "")
+    monkeypatch.setattr("aqt.installer.downloadBinaryFile", mock_download_archive)
+
+    # A desktop build and a cross-compiled one of the version are installed already
+    out = tmp_path / "out"
+    desktop = out / "6.8.1" / "gcc_64"
+    (desktop / "bin").mkdir(parents=True)
+    (desktop / "bin" / "qt.conf").write_text("[Paths]\nPrefix=..\n", encoding="utf-8")
+    android = out / "6.8.1" / "android_arm64_v8a"
+    (android / "bin").mkdir(parents=True)
+    (android / "bin" / "target_qt.conf").write_text("[Paths]\nDocumentation=doc\nHostPrefix=../../gcc_64\n", "utf-8")
+
+    cli = Cli()
+    cli._setup_settings()
+    cmd = ["install-doc", "6.8.1", "-m", "qtcharts", "--archives", "qtcore", "--outputdir", str(out)]
+    result = cli.run(cmd)
+    out_text, err = capsys.readouterr()
+    assert result == 0, err
+    assert re.match(
+        r"^INFO    : aqtinstall\(aqt\) v.* on Python 3.*\n"
+        r"INFO    : Downloading qtcore\.\.\.\n"
+        r"Finished installation of qtcore-documentation\.7z in .*\n"
+        r"INFO    : Downloading qtcharts\.\.\.\n"
+        r"Finished installation of qtcharts-documentation\.7z in .*\n"
+        r"INFO    : Patching .*6\.8\.1[/\\]android_arm64_v8a[/\\]bin[/\\]target_qt\.conf\n"
+        r"INFO    : Patching .*6\.8\.1[/\\]gcc_64[/\\]bin[/\\]qt\.conf\n"
+        r"INFO    : Finished installation\n"
+        r"INFO    : Time elapsed: .* second",
+        err,
+    ), err
+    # The documentation's own Updates.xml alone is read, with its checksum
+    assert sorted(url.split("/qtsdkrepository/")[1] for url in requested) == [
+        f"{folder.split('/qtsdkrepository/')[1]}/Updates.xml",
+        f"{folder.split('/qtsdkrepository/')[1]}/Updates.xml.sha256",
+    ]
+
+    docs = out / "Docs" / "Qt-6.8.1"
+    assert (docs / "qtcore" / "qtcore.index").read_text("utf-8") == "qtcore documentation"
+    assert (docs / "qtcharts" / "qtcharts.index").read_text("utf-8") == "qtcharts documentation"
+    assert not (docs / "qtgui").exists()
+    # The builds of the version name the documentation now
+    assert (desktop / "bin" / "qt.conf").read_text("utf-8") == "[Paths]\nPrefix=..\nDocumentation=../../Docs/Qt-6.8.1\n"
+    assert (android / "bin" / "target_qt.conf").read_text("utf-8") == (
+        "[Paths]\nDocumentation=../../Docs/Qt-6.8.1\nHostPrefix=../../gcc_64\n"
+    )
+
+    # Each archive has its record, which is no part of a Qt build
+    records = {
+        facts["archive"].split("/")[-1]: facts
+        for facts in (json.loads(record.read_text("utf-8")) for record in (out / ".aqtinstall").glob("*.json"))
+    }
+    assert sorted(records) == [
+        "6.8.1-0-202411221531qtcharts-documentation.7z",
+        "6.8.1-0-202411221531qtcore-documentation.7z",
+    ]
+    qtcore = records["6.8.1-0-202411221531qtcore-documentation.7z"]
+    # --archives took one of the two archives of Qt's own documentation
+    assert (qtcore["package"], qtcore["module"], qtcore["archives_of_package"]) == ("qt.qt6.681.doc", "", 1)
+    assert (qtcore["qt"], qtcore["into"], qtcore["files"]) == ("", "Docs/Qt-6.8.1", ["qtcore/qtcore.index"])
+    qtcharts = records["6.8.1-0-202411221531qtcharts-documentation.7z"]
+    assert (qtcharts["package"], qtcharts["module"], qtcharts["archives_of_package"]) == (
+        "qt.qt6.681.doc.qtcharts",
+        "qtcharts",
+        1,
+    )
+    assert installed_qt(str(out)) == {}
 
 
 def test_is_7zfile_detects_signature_even_if_is_zipfile(tmp_path, monkeypatch):
@@ -1743,3 +1735,292 @@ def test_install_installer_takes_a_kept_archive_from_the_archive_folder(monkeypa
     assert install_with_hash(right) == ["downloaded"]
     assert (tmp_path / "archive.7z").read_bytes() == made
     assert tool.read_bytes() == b"a tool"
+
+
+def install_archive(monkeypatch, folder: Path, name: str, files: Dict[str, Optional[bytes]], **facts) -> QtPackage:
+    """Makes a 7z archive that holds `files`, a folder where the content is None, installs it
+    into the folder's `out` as part of the Qt build in 6.9.9/gcc_64, and returns the package
+    that names it"""
+    made = folder / "made"
+    (made / "empty").mkdir(parents=True, exist_ok=True)
+    with py7zr.SevenZipFile(made / f"{name}.7z", "w") as szf:
+        for path, content in files.items():
+            if content is None:
+                szf.write(made / "empty", path)
+            else:
+                szf.writestr(content, path)
+    qt_package = QtPackage(
+        name,
+        "base_url",
+        f"online/qtsdkrepository/{name}.7z",
+        f"{name}.7z",
+        "",
+        "package_desc",
+        "pkg_update_name",
+        module=facts.get("module", ""),
+        archives_of_package=facts.get("archives_of_package", 1),
+        qt_folder="6.9.9/gcc_64",
+    )
+    monkeypatch.setattr("aqt.installer.get_hash", lambda *args, **kwargs: "")
+    monkeypatch.setattr("aqt.installer.downloadBinaryFile", lambda url, out, *args: shutil.copy(made / f"{name}.7z", out))
+    installer(
+        qt_package=qt_package,
+        base_dir=str(folder / "out"),
+        queue=MockMultiprocessingManager.Queue(),
+        archive_dest=folder,
+        settings_ini=Settings.configfile,
+        keep=False,
+    )
+    return qt_package
+
+
+def install_qt_with_a_module(monkeypatch, folder: Path) -> Path:
+    """Installs a Qt of one archive and a module of two, which share a file with it, and
+    returns the folder of the Qt"""
+    install_archive(
+        monkeypatch,
+        folder,
+        "qtbase",
+        {"6.9.9/gcc_64/bin/tool": b"a tool", "6.9.9/gcc_64/lib/shared": b"shared", "6.9.9/gcc_64/both": None},
+    )
+    install_archive(
+        monkeypatch,
+        folder,
+        "qtextra",
+        {"6.9.9/gcc_64/lib/libextra": b"extra", "6.9.9/gcc_64/lib/shared": b"shared"},
+        module="qtextra",
+        archives_of_package=2,
+    )
+    install_archive(
+        monkeypatch,
+        folder,
+        "qtextra-qml",
+        {
+            "6.9.9/gcc_64/qml/Extra/deep/qmldir": b"module Extra",
+            "6.9.9/gcc_64/plugins/extra/empty": None,
+            "6.9.9/gcc_64/both": None,
+        },
+        module="qtextra",
+        archives_of_package=2,
+    )
+    return folder / "out" / "6.9.9" / "gcc_64"
+
+
+def records_of(folder: Path) -> List[str]:
+    return sorted(record.name.split(".7z.")[0] + record.suffix for record in (folder / "out" / ".aqtinstall").iterdir())
+
+
+def test_installed_qt_tells_the_builds_and_their_modules(monkeypatch, tmp_path):
+    out = str(tmp_path / "out")
+    assert installed_qt(out) == {}
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True}}
+    # A module with one of its two archives is not there in full
+    install_archive(
+        monkeypatch, tmp_path, "qtextra", {"6.9.9/gcc_64/lib/libextra": b"extra"}, module="qtextra", archives_of_package=2
+    )
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True, "qtextra": False}}
+    install_archive(
+        monkeypatch, tmp_path, "qtextra-qml", {"6.9.9/gcc_64/qml/qmldir": b""}, module="qtextra", archives_of_package=2
+    )
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True, "qtextra": True}}
+    # A part whose files are gone is not installed
+    shutil.rmtree(tmp_path / "out" / "6.9.9" / "gcc_64" / "bin")
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": False, "qtextra": True}}
+
+
+def test_uninstall_qt_removes_a_module_and_nothing_else(monkeypatch, tmp_path):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    out = str(tmp_path / "out")
+    (qt / "lib" / "made-later").write_bytes(b"not from an archive")
+    os.chmod(qt / "lib" / "libextra", stat.S_IREAD)
+    assert records_of(tmp_path) == [
+        "qtbase.files",
+        "qtbase.json",
+        "qtextra-qml.files",
+        "qtextra-qml.json",
+        "qtextra.files",
+        "qtextra.json",
+    ]
+
+    uninstall_qt(out, "6.9.9/gcc_64", ["qtextra"])
+
+    # The module's files are gone, with the folders they leave empty
+    assert not (qt / "lib" / "libextra").exists()
+    assert not (qt / "qml").exists()
+    # So is the empty folder that the module brought, but not the one that Qt itself brought too
+    assert not (qt / "plugins").exists()
+    assert (qt / "both").is_dir()
+    # What Qt itself brought stays, the file that the module brought too included
+    assert (qt / "bin" / "tool").read_bytes() == b"a tool"
+    assert (qt / "lib" / "shared").read_bytes() == b"shared"
+    assert (qt / "lib" / "made-later").exists()
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True}}
+    # The module installs again afterwards
+    install_archive(monkeypatch, tmp_path, "qtextra", {"6.9.9/gcc_64/lib/libextra": b"extra"}, module="qtextra")
+    assert (qt / "lib" / "libextra").read_bytes() == b"extra"
+
+
+def test_uninstall_qt_of_a_module_that_is_not_there_changes_nothing(monkeypatch, tmp_path, capsys):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    before = sorted(path for path in qt.rglob("*"))
+    uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtother"])
+    assert "qtother is not recorded as installed" in capsys.readouterr().err
+    # An empty list of modules is no request to remove the whole Qt, and neither is an empty name
+    uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", [])
+    with pytest.raises(CliInputError):
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", [""])
+    assert sorted(path for path in qt.rglob("*")) == before
+    cli = Cli()
+    cli._setup_settings()
+    with pytest.raises(SystemExit):
+        cli.run(["uninstall-qt", "linux", "desktop", "6.9.9", "gcc_64", "--outputdir", str(tmp_path / "out"), "-m"])
+    assert sorted(path for path in qt.rglob("*")) == before
+    assert len(records_of(tmp_path)) == 6
+
+
+def test_uninstall_qt_removes_no_file_outside_the_qt(monkeypatch, tmp_path):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    outside = tmp_path / "out" / "outside"
+    outside.write_bytes(b"not Qt's")
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("qtextra.7z.*.files"):
+        files_list.write_text("6.9.9/gcc_64/lib/libextra\n6.9.9/gcc_64/../../outside\noutside\n", encoding="utf-8")
+    uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
+    assert not (qt / "lib" / "libextra").exists()
+    assert outside.read_bytes() == b"not Qt's"
+
+
+def test_uninstall_qt_removes_a_whole_qt(monkeypatch, tmp_path):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    os.chmod(qt / "bin" / "tool", stat.S_IREAD)
+    uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64")
+    assert not qt.exists()
+    # The version's folder goes with its last build
+    assert not qt.parent.exists()
+    assert records_of(tmp_path) == []
+    # aqt removes only what it has a record of
+    (tmp_path / "out" / "6.9.9" / "gcc_64").mkdir(parents=True)
+    with pytest.raises(CliInputError) as error:
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64")
+    assert "aqt removes only what it installed itself" in str(error.value)
+    assert qt.exists()
+
+
+def test_cli_lists_and_uninstalls(monkeypatch, tmp_path, capsys):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    out = str(tmp_path / "out")
+    cli = Cli()
+    cli._setup_settings()
+    assert cli.run(["list-installed", "--outputdir", out]) == 0
+    assert capsys.readouterr().out == "6.9.9/gcc_64 qtextra\n"
+    assert cli.run(["uninstall-qt", "linux", "desktop", "6.9.9", "gcc_64", "--outputdir", out, "-m", "qtextra"]) == 0
+    assert not (qt / "lib" / "libextra").exists()
+    capsys.readouterr()
+    assert cli.run(["list-installed", "--outputdir", out]) == 0
+    assert capsys.readouterr().out == "6.9.9/gcc_64\n"
+    assert cli.run(["uninstall-qt", "linux", "desktop", "6.9.9", "gcc_64", "--outputdir", out]) == 0
+    assert not qt.exists()
+    capsys.readouterr()
+    assert cli.run(["list-installed", "--outputdir", out]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_uninstalls_by_the_folder_it_lists(monkeypatch, tmp_path, capsys):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    out = str(tmp_path / "out")
+    cli = Cli()
+    cli._setup_settings()
+    assert cli.run(["list-installed", "--outputdir", out]) == 0
+    assert capsys.readouterr().out == "6.9.9/gcc_64 qtextra\n"
+    # The folder that list-installed prints takes the place of the host and the architecture
+    assert cli.run(["uninstall-qt", "gcc_64", "desktop", "6.9.9", "--outputdir", out, "-m", "qtextra"]) == 0
+    assert not (qt / "lib" / "libextra").exists()
+    assert (qt / "bin" / "tool").exists()
+    assert cli.run(["uninstall-qt", "gcc_64", "desktop", "6.9.9", "--outputdir", out]) == 0
+    assert not qt.exists()
+    capsys.readouterr()
+    assert cli.run(["list-installed", "--outputdir", out]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_lists_no_build_whose_qt_itself_has_no_record(monkeypatch, tmp_path, capsys):
+    # A module alone, as --noarchives installs it, or as a run leaves it that was cut off early
+    install_archive(monkeypatch, tmp_path, "qtextra", {"6.9.9/gcc_64/lib/libextra": b"extra"}, module="qtextra")
+    cli = Cli()
+    cli._setup_settings()
+    capsys.readouterr()
+    assert cli.run(["list-installed", "--outputdir", str(tmp_path / "out")]) == 0
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "aqt has no record of Qt itself there, only of qtextra" in err
+    # Qt itself with one of its two archives is not listed either
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"}, archives_of_package=2)
+    assert cli.run(["list-installed", "--outputdir", str(tmp_path / "out")]) == 0
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "not installed in full: Qt itself" in err
+
+
+def test_uninstall_qt_leaves_a_qt_that_is_a_link(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Making a link needs a right that a Windows user may lack")
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    real = tmp_path / "real"
+    qt.rename(real)
+    qt.symlink_to(real)
+    mode = real.stat().st_mode
+    with pytest.raises(CliInputError):
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64")
+    assert (real / "bin" / "tool").read_bytes() == b"a tool"
+    assert real.stat().st_mode == mode
+    assert len(records_of(tmp_path)) == 6
+
+
+def test_uninstall_qt_refuses_when_a_staying_archive_has_no_list(monkeypatch, tmp_path):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("qtbase.7z.*.files"):
+        files_list.unlink()
+    with pytest.raises(CliInputError):
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
+    assert (qt / "lib" / "shared").read_bytes() == b"shared"
+    assert (qt / "lib" / "libextra").exists()
+
+
+def test_uninstall_qt_removes_no_file_behind_a_link_that_leads_out_of_the_qt(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Making a link needs a right that a Windows user may lack")
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "victim").write_bytes(b"not Qt's")
+    (qt / "lib" / "ext").symlink_to(elsewhere)
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("qtextra.7z.*.files"):
+        files_list.write_text("6.9.9/gcc_64/lib/libextra\n6.9.9/gcc_64/lib/ext/victim\n", encoding="utf-8")
+    uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
+    assert not (qt / "lib" / "libextra").exists()
+    assert (elsewhere / "victim").read_bytes() == b"not Qt's"
+
+
+def test_uninstall_qt_removes_no_module_of_a_qt_that_is_a_link(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Making a link needs a right that a Windows user may lack")
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    real = tmp_path / "real"
+    qt.rename(real)
+    qt.symlink_to(real)
+    with pytest.raises(CliInputError):
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
+    assert (real / "lib" / "libextra").read_bytes() == b"extra"
+    assert len(records_of(tmp_path)) == 6
+
+
+def test_install_installs_again_an_archive_whose_record_has_no_list_of_files(monkeypatch, tmp_path):
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("*.files"):
+        files_list.unlink()
+    tool = tmp_path / "out" / "6.9.9" / "gcc_64" / "bin" / "tool"
+    tool.write_bytes(b"changed")
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
+    assert tool.read_bytes() == b"a tool"
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
