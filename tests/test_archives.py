@@ -20,6 +20,7 @@ from aqt.exceptions import (
     ArchiveDownloadError,
     ArchiveListError,
     ChecksumDownloadFailure,
+    CliInputError,
     MissingChecksumError,
     NoPackageFound,
 )
@@ -702,6 +703,13 @@ def test_doc_archives_nonexistent_module(doc_681_repository):
     assert error.value.suggested_action == [
         "Please use 'aqt list-doc 6.8.1 --modules' to show the modules that have documentation."
     ]
+
+
+def test_doc_archives_unknown_archive(doc_681_repository):
+    with pytest.raises(CliInputError) as error:
+        DocArchives("6.8.1", Settings.baseurl, subarchives=["qtcore", "qtwidget", "qtnothing"])
+    assert str(error.value) == "The documentation of Qt 6.8.1 has no archive named qtwidget, qtnothing."
+    assert error.value.suggested_action == ["Please use 'aqt list-doc 6.8.1' to show its archives."]
 
 
 def test_doc_archives_of_an_unknown_version(monkeypatch):

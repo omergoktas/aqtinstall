@@ -1310,12 +1310,13 @@ def installed_qt(output_dir: str) -> Dict[str, Dict[str, bool]]:
     """Returns the Qt builds that aqt installed into `output_dir`, each by its folder there, such
     as 6.12.0/gcc_arm64. A build has its parts by name, Qt itself under the empty name and every
     add-on module under its own, and for each part whether it is there in full: every archive of
-    its package has a record, and the files the records name are still there. A part that has
-    no record at all is not among them. Nothing is asked of a server."""
+    its package has a record with the list of its files beside it, and the files the records
+    name are still there, as for install-qt. A part that has no record at all is not among them.
+    Nothing is asked of a server."""
     parts: Dict[Tuple[str, str], List[int]] = {}
-    for _record, facts in _records_of_qt(output_dir):
+    for record, facts in _records_of_qt(output_dir):
         there, needed = parts.setdefault((facts["qt"], str(facts.get("module", ""))), [0, 0])
-        if _has_its_files(facts, os.path.join(output_dir, str(facts.get("into", "")))):
+        if _files_list_of(record).is_file() and _has_its_files(facts, os.path.join(output_dir, str(facts.get("into", "")))):
             there += 1
         try:
             needed = max(needed, int(facts.get("archives_of_package", 0)))

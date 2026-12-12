@@ -13,6 +13,7 @@ The fork becomes an installer of its own: Qt 6.8 and newer, its modules and its 
 
 - Post-install patching in `Updater.update()` and `--noarchives` add-on installs now follows Qt's Maintenance Tool across desktop and cross-compiled builds (`qt.conf`, `target_qt.conf`, `lib/cmake/*.cmake`, `mkspecs/*.pri`, `qt-cmake` wrappers, `.prl`/`.pc`/`.la` files, and Unix execute bits on scripts from Windows-built archives).
 - A build's `qt.conf` and `target_qt.conf` name the version's documentation, `<outputdir>/Docs/Qt-<version>`, once `install-doc` has installed it, and the build's own `doc` folder until then, so `qmake -query QT_INSTALL_DOCS` always names a folder that exists.
+- `install-doc --archives` stops at a name that is not among the archives of Qt's own documentation, where `install-qt --archives` passes over it.
 - `install-doc` and `list-doc` take the Qt version alone, `aqt install-doc 6.12.1`: Qt keeps the documentation once for every host.
 - `list-qt --arch` prints the architectures of Android and Windows in a fixed order.
 - Dropped unused runtime dependency `patch-ng` and metapackage `bs4` (using `beautifulsoup4` directly).

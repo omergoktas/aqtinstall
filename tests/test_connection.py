@@ -9,7 +9,7 @@ import aqt
 @pytest.mark.enable_socket
 @pytest.mark.remote_data
 def test_cli_unknown_version(capsys):
-    wrong_version = "5.16.0"
+    wrong_version = "6.99.0"
     cli = aqt.installer.Cli()
     assert cli.run(["install-qt", "mac", "desktop", wrong_version]) == 1
     out, err = capsys.readouterr()
@@ -21,7 +21,7 @@ def test_cli_unknown_version(capsys):
     Expected result when no redirect occurs:
 
     INFO    : aqtinstall(aqt) v.* on Python 3.*
-    ERROR   : Failed to locate XML data for Qt version '5.16.0'.
+    ERROR   : Failed to locate XML data for Qt version '6.99.0'.
     ==============================Suggested follow-up:==============================
     * Please use 'aqt list-qt mac desktop' to show versions available.
 
@@ -29,7 +29,7 @@ def test_cli_unknown_version(capsys):
 
     INFO    : aqtinstall(aqt) v.* on Python 3.*
     WARNING : Connection to 'https://download.qt.io' failed. Retrying with fallback '.*'.
-    ERROR   : Failed to locate XML data for Qt version '5.16.0'.
+    ERROR   : Failed to locate XML data for Qt version '6.99.0'.
     """
 
     matcher = re.compile(

@@ -731,6 +731,14 @@ class DocArchives(QtArchives):
     def _get_archives(self):
         name = f"qt{self.version.major}_{self._version_str()}_{QtRepoProperty.doc_extension()}"
         self._get_archives_base(name)
+        if self.subarchives and self.is_include_base_package:
+            found = {package.name for package in self.archives if not package.module}
+            unknown = [archive for archive in self.subarchives if archive not in found]
+            if unknown:
+                raise CliInputError(
+                    f"The documentation of Qt {self.version} has no archive named {', '.join(unknown)}.",
+                    suggested_action=[f"Please use 'aqt list-doc {self.version}' to show its archives."],
+                )
 
     def _collect_extension_update_xmls(self, os_segment: str) -> List[UpdateXmls]:
         return []  # The extensions keep no documentation of their own beside it

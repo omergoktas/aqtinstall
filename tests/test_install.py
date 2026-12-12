@@ -1827,6 +1827,10 @@ def test_installed_qt_tells_the_builds_and_their_modules(monkeypatch, tmp_path):
     # A part whose files are gone is not installed
     shutil.rmtree(tmp_path / "out" / "6.9.9" / "gcc_64" / "bin")
     assert installed_qt(out) == {"6.9.9/gcc_64": {"": False, "qtextra": True}}
+    # A part whose record lost the list of its files is not installed either, as install-qt sees it
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("qtextra-qml*.files"):
+        files_list.unlink()
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": False, "qtextra": False}}
 
 
 def test_uninstall_qt_removes_a_module_and_nothing_else(monkeypatch, tmp_path):

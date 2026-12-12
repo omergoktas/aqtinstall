@@ -109,7 +109,7 @@ aqt install-doc <version> [-m MOD...] [--archives NAME...] [options]
 Without further arguments it installs the documentation of Qt itself: for every module of a Qt build its pages, its `.index` file, which `qdoc` reads to link into that module, and its `.qch` help file for Qt Creator and Qt Assistant, plus `global` and `config`, `qdoc`'s shared settings (the archive `qt5`). It is the same for every host.
 
 - `-m`, `--modules MOD...`: Also install the documentation of these add-on modules, or of all of them with `all`.
-- `--archives NAME...`: Install only the named archives of Qt's own documentation, such as `qt5 qtcore qtgui`.
+- `--archives NAME...`: Install only the named archives of Qt's own documentation, such as `qt5 qtcore qtgui`. A name that is not among them, as `list-doc <version>` lists them, stops the install.
 
 It accepts the same `-O`, `-b`, `--timeout`, `-k`, `-d`, `--dry-run`, and `--UNSAFE-ignore-hash` options as `install-qt`.
 
