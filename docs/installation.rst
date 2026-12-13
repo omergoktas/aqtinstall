@@ -5,25 +5,39 @@
 Installation
 ============
 
-Requirements
-------------
+Standalone binary
+-----------------
 
-- Minimum Python version:  3.12
+Download the binary for your platform from the `GitHub releases`_ page
+(``aqt-linux-amd64``, ``aqt-linux-arm64``, ``aqt-macos-amd64``, ``aqt-macos-arm64``,
+``aqt-windows-amd64.exe``, or ``aqt-windows-arm64.exe``). No Python installation is required.
 
-- Recommended Python version:  3.13
-
-- Dependencies: requests, py7zr, semantic_version, patch, texttable, bs4, defusedxml, humanize
+.. _`GitHub releases`: https://github.com/omergoktas/aqtinstall/releases
 
 
-Install by pip command
-----------------------
+Requirements (from source)
+--------------------------
 
-Same as usual, it can be installed with ``pip``
+- Minimum Python version: 3.12
+
+- Tested Python versions: 3.12, 3.14
+
+- Direct dependencies: requests, py7zr, semantic-version, patch-ng, texttable, bs4, defusedxml, humanize
+  (all direct and transitive dependencies are pinned in ``pyproject.toml``)
+
+
+Install from source
+-------------------
+
+This fork is not published on PyPI. Install a tagged release with ``pipx`` or ``pip``:
 
 .. code-block:: bash
 
-    $ pip install aqtinstall
+    $ pipx install git+https://github.com/omergoktas/aqtinstall@v4.5.0
 
+.. code-block:: bash
+
+    $ pip install git+https://github.com/omergoktas/aqtinstall@v4.5.0
 
 
 Command changes
@@ -61,4 +75,3 @@ compatibility, but are no longer recommended.
 +------------------+---------------------+----------------------------+
 | list-tool        |                     |                            |
 +------------------+---------------------+----------------------------+
-

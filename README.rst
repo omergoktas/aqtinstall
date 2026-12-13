@@ -1,263 +1,190 @@
-Another Qt installer(aqt)
-=========================
+Another Qt installer (aqt)
+==========================
 
-This is Ömer Göktaş's fork of `aqtinstall`_, kept and versioned on its own from 4.0.0 on.
-It is not on PyPI. Each release carries ``aqt`` as a standalone program for Linux, macOS and
-Windows, each on AMD64 and ARM64, which needs no Python: ``aqt-linux-amd64``, ``aqt-linux-arm64``,
-``aqt-macos-amd64``, ``aqt-macos-arm64``, ``aqt-windows-amd64.exe`` and ``aqt-windows-arm64.exe``.
-`mise`_ installs it from the release, in a ``mise.toml``:
+A command-line alternative to the official graphical Qt installer, for CI and terminal use.
+It downloads and installs prebuilt Qt binaries, add-on modules, documentation, examples, sources,
+tools, and Qt Creator directly from Qt's download mirrors.
 
-.. code-block:: toml
+This is Ömer Göktaş's fork of `aqtinstall`_, kept and versioned independently from 4.0.0 on.
+It is not published on PyPI.
 
-    [tools."github:omergoktas/aqtinstall"]
-    version = "4.5.0"
-    bin = "aqt"
+.. note::
+    Qt packages are served by The Qt Company and its mirrors, which may remove end-of-support
+    versions at any time.
 
-    [tools."github:omergoktas/aqtinstall".platforms]
-    linux-x64 = { asset_pattern = "aqt-linux-amd64" }
-    linux-arm64 = { asset_pattern = "aqt-linux-arm64" }
-    macos-x64 = { asset_pattern = "aqt-macos-amd64" }
-    macos-arm64 = { asset_pattern = "aqt-macos-arm64" }
-    windows-x64 = { asset_pattern = "aqt-windows-amd64.exe" }
-    windows-arm64 = { asset_pattern = "aqt-windows-arm64.exe" }
+.. warning::
+    This project is not affiliated with The Qt Company or The Qt Project. Please do not contact
+    them for support with aqtinstall.
 
-Or install a version by its tag from this repository, which needs Python and git:
+
+Install
+-------
+
+Standalone binary (no Python required)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Download the executable for your platform from `Releases`_:
+
+- Linux: ``aqt-linux-amd64``, ``aqt-linux-arm64`` (built on Rocky Linux 9.0, glibc 2.34+)
+- macOS: ``aqt-macos-amd64``, ``aqt-macos-arm64``
+- Windows: ``aqt-windows-amd64.exe``, ``aqt-windows-arm64.exe``
+
+Make it executable and put it on your ``PATH`` (or run it directly):
+
+.. code-block:: console
+
+    # Linux / macOS
+    chmod +x aqt-macos-arm64
+    mv aqt-macos-arm64 /usr/local/bin/aqt
+    aqt version
+
+.. code-block:: console
+
+    # Windows
+    .\aqt-windows-amd64.exe version
+
+From source (Python 3.12+ and git)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: console
 
     pipx install git+https://github.com/omergoktas/aqtinstall@v4.5.0
 
-What it has that aqtinstall 3.3 does not:
+Or with ``pip``:
 
-- Downloads from the fastest mirror over several connections; on a fast line a whole Qt arrives in
-  about half the time.
-- An install that was cut off goes on where it stopped, and an install that names one module more
-  downloads that module alone.
-- ``aqt list-installed`` lists the Qt builds in a directory with their add-on modules, and
-  ``aqt uninstall-qt`` removes a Qt, or only some of its modules.
-- ``aqt install-qt`` and ``aqt uninstall-qt`` also take a Qt build by its folder, such as
-  ``gcc_arm64``, in place of the host and the architecture.
-- ``aqt install-qt --host-folder`` names the desktop Qt that an Android, iOS or WebAssembly Qt
-  runs its tools from, such as ``msvc2022_arm64``, where aqt would otherwise guess, and on Windows
-  always guess a MinGW build.
-- Post-install patching follows Qt's Maintenance Tool across desktop, cross-compiled and
-  ``--noarchives`` add-on installs (``qt.conf``, ``target_qt.conf``, CMake and ``.pri`` files,
-  ``qt-cmake`` wrappers, ``.prl``/``.pc``/``.la`` files, and Unix execute bits), pointing
-  ``qt.conf`` and ``target_qt.conf`` at ``Docs/Qt-<version>`` and ``Examples/Qt-<version>`` once
-  installed.
-- ``aqt list-qtcreator`` and ``aqt install-qtcreator`` list and install prebuilt Qt Creator
-  releases from Qt's ``official_releases`` and ``archive`` trees.
-- No ``aqtinstall.log`` is written unless ``AQT_LOG_FILE`` names one, and nothing is made in the home folder.
-- It knows the iOS kits of Qt 6.12.
-- It never uses an ``Updates.xml`` that it cannot check: when the file's checksum cannot be
-  downloaded, the install stops, unless ``--UNSAFE-allow-missing-hash`` allows it.
-- Every package it takes, the dependencies of its dependencies too, is pinned to one version, so
-  an install of a tag gets the same packages every time.
+.. code-block:: console
 
-The `ChangeLog`_ has the rest.
+    pip install git+https://github.com/omergoktas/aqtinstall@v4.5.0
 
-.. _`aqtinstall`: https://github.com/miurahr/aqtinstall
-.. _`mise`: https://mise.jdx.dev
-.. _`ChangeLog`: docs/CHANGELOG.rst
+If you use `mise`_, you can also install Qt or Qt Creator through `mise-qt`_ and
+`mise-qt-creator`_, or fetch a release binary directly with the ``github:omergoktas/aqtinstall``
+backend.
 
 
-This is a utility alternative to the official graphical Qt installer, for using in CI environment
-where an interactive UI is not usable, or just on command line.
+Usage
+-----
 
-It can automatically download prebuilt Qt binaries, documents and sources for target specified,
-when the versions are on Qt download mirror sites.
+Query available architectures and modules for a Qt version:
+
+.. code-block:: console
+
+    aqt list-qt windows desktop --arch 6.12.1
+    aqt list-qt windows desktop --modules 6.12.1 win64_msvc2022_64
+
+Install Qt with add-on modules into a target directory:
+
+.. code-block:: console
+
+    aqt install-qt windows desktop 6.12.1 win64_msvc2022_64 -m qtimageformats -O C:/Qt
+
+Install documentation for that version:
+
+.. code-block:: console
+
+    aqt install-doc windows 6.12.1 -O C:/Qt
+
+Inspect or uninstall Qt builds and individual modules:
+
+.. code-block:: console
+
+    aqt list-installed -O C:/Qt
+    aqt uninstall-qt windows desktop 6.12.1 win64_msvc2022_64 -m qtimageformats -O C:/Qt
+
+Install a mobile build against a specific desktop host Qt:
+
+.. code-block:: console
+
+    aqt install-qt all_os android 6.12.1 android_arm64_v8a --host-folder msvc2022_arm64 -O C:/Qt
+
+List or install prebuilt Qt Creator releases:
+
+.. code-block:: console
+
+    aqt list-qtcreator
+    aqt install-qtcreator mac 21.0.0 -O ~/QtCreator
+
+Run ``aqt <command> --help`` for all options.
 
 .. note::
-    Because it is an installer utility, it can download from Qt distribution site and its mirror.
-    The site is operated by The Qt Company who may remove versions you may want to use that become end of support.
-    Please don't blame us.
-
-.. warning::
-    This is NOT franchised with The Qt Company and The Qt Project. Please don't ask them about aqtinstall.
+    aqt does not modify your environment variables (such as ``PATH`` or ``QT_PLUGIN_PATH``), so
+    multiple Qt versions can coexist cleanly.
 
 
-License and copyright
----------------------
+What's different from upstream
+------------------------------
 
-This program is distributed under MIT license.
+Compared with upstream `miurahr/aqtinstall`_, this fork adds and changes the following:
 
-Qt SDK and its related files are under its licenses. When using aqtinstall, you are considered
-to agree upon Qt licenses. **aqtinstall installs Qt SDK as of a (L)GPL Free Software.**
+- **Six-platform standalone binaries:** Every release ships PyInstaller executables for Linux,
+  macOS, and Windows on both AMD64 and ARM64.
+- **Qt Maintenance Tool patching:** Post-install patching covers desktop, cross-compiled, and
+  ``--noarchives`` add-on installs (``qt.conf``, ``target_qt.conf``, CMake and ``.pri`` files,
+  ``qt-cmake`` wrappers, ``.prl``/``.pc``/``.la`` files, and Unix execute bits), pointing
+  ``qt.conf`` and ``target_qt.conf`` at ``Docs/Qt-<version>`` and ``Examples/Qt-<version>`` only
+  when those folders exist.
+- **Faster, resumable, cacheable installs:** Picks the fastest mirror and downloads large archives
+  over multiple connections; skips already-installed archives so interrupted runs resume and adding
+  modules downloads only the new ones; ``--keep --archive-dest <dir>`` reuses checksum-verified
+  local archives as a download cache.
+- **Inspect and uninstall:** Adds ``aqt list-installed`` and ``aqt uninstall-qt`` (full builds or
+  individual modules), and lets ``install-qt`` and ``uninstall-qt`` accept a Qt build's folder name
+  (such as ``gcc_arm64``) in place of host and architecture.
+- **Explicit host kit for cross builds:** ``install-qt --host-folder <folder>`` names the desktop
+  host Qt used by Android, iOS, and WebAssembly builds instead of guessing.
+- **Qt Creator support:** Adds ``aqt list-qtcreator`` and ``aqt install-qtcreator`` for prebuilt Qt
+  Creator packages from ``official_releases`` and ``archive``.
+- **Stricter defaults and clean home directory:** Fails if an ``Updates.xml`` checksum cannot be
+  downloaded (override with ``--UNSAFE-allow-missing-hash``), pins every direct and transitive
+  Python dependency, requires Python 3.12+, writes no ``aqtinstall.log`` unless ``AQT_LOG_FILE`` is
+  set, and creates nothing in the home directory.
 
-For details see `Qt Licensing`_ and `Licenses used in Qt6`_
-
-.. _`Qt Licensing`: https://doc.qt.io/qt-6/licensing.html
-
-.. _`Licenses used in Qt6`: https://doc.qt.io/qt-6/licenses-used-in-qt.html
-
-Requirements
-------------
-
-- Minimum Python version:
-    3.12
-
-- Recommended Python version:
-    3.14 (frequently tested on)
-
-- Dependencies:
-    requests
-    semantic_version
-    patch
-    py7zr
-    texttable
-    bs4
-    defusedxml
-
-- Operating Systems:
-    Linux, macOS, MS Windows
+See the `ChangeLog`_ for the full release history.
 
 
 Documentation
 -------------
 
-There is precise documentation with many examples.
-You are recommended to read the *Getting started* section.
-
-- Getting started: https://aqtinstall.readthedocs.io/en/latest/getting_started.html
-- Stable: https://aqtinstall.readthedocs.io/en/stable
-- Latest: https://aqtinstall.readthedocs.io/en/latest
-
-Install
--------
-
-Same as usual, it can be installed with ``pip``:
-
-.. code-block:: console
-
-    pip install -U pip
-    pip install aqtinstall
-
-You are recommended to update pip before installing aqtinstall.
-
-.. note::
-
-    aqtinstall depends several packages, that is required to download files from internet, and extract 7zip archives,
-    some of which are precompiled in several platforms.
-    Older pip does not handle it expectedly(see #230).
-
-.. note::
-
-    When you want to use it on MSYS2/Mingw64 environment, you need to set environmental variable
-    ``export SETUPTOOLS_USE_DISTUTILS=stdlib``, because of setuptools package on mingw wrongly
-    raise error ``VC6.0 is not supported``
-
-.. warning::
-
-    There is an unrelated package `aqt` in pypi. Please don't confuse with it.
-
-It may be difficult to set up some Windows systems with the correct version of Python and all of ``aqt``'s dependencies.
-To get around this problem, ``aqtinstall`` offers ``aqt.exe``, a Windows executable that contains Python and all required dependencies.
-You may access ``aqt.exe`` from the `Releases section`_, under "assets", or via the persistent link to `the continuous build`_ of ``aqt.exe``.
-
-.. _`Releases section`: https://github.com/miurahr/aqtinstall/releases
-.. _`the continuous build`: https://github.com/miurahr/aqtinstall/releases/download/Continuous/aqt.exe
+- CLI reference and guides: `docs/`_ (and upstream's `Read the Docs`_ for shared base commands)
+- Release notes: `ChangeLog`_
 
 
-Example
---------
+Requirements
+------------
 
-When installing Qt SDK 6.2.0 for Windows.
+Only needed when installing from source (standalone binaries bundle Python and all dependencies):
 
-Check the options that can be used with the ``list-qt`` subcommand, and query available architectures:
-
-.. code-block:: console
-
-    aqt list-qt windows desktop --arch 6.2.0
-
-Then you may get candidates: ``win64_mingw81 win64_msvc2019_64 win64_msvc2019_arm64``. You can also query the available modules:
-
-.. code-block:: console
-
-    aqt list-qt windows desktop --modules 6.2.0 win64_mingw81
+- **Python:** 3.12 or newer (tested on 3.12 and 3.14)
+- **Operating Systems:** Linux, macOS, Windows
+- **Dependencies:** pinned in ``pyproject.toml``
 
 
-When you decide to install Qt SDK version 6.2.0 for mingw v8.1:
+License and copyright
+---------------------
 
-.. code-block:: console
+This program is distributed under the MIT license.
 
-    aqt install-qt windows desktop 6.2.0 win64_mingw81 -m all
+Qt SDK and its related files are under their own licenses. When using aqtinstall, you agree to Qt's
+licenses. **aqtinstall installs the Qt SDK under its open-source (L)GPL terms.**
 
-The optional `-m all` argument installs all the modules available for Qt 6.2.0; you can leave it off if you don't want those modules.
-
-To install Qt 6.2.0 with the modules 'qtcharts' and 'qtnetworking', you can use this command (note that the module names are lowercase):
-
-.. code-block:: console
-
-    aqt install-qt windows desktop 6.2.0 win64_mingw81 -m qtcharts qtnetworking
-
-When you want to install Qt for android with required desktop toolsets
-
-.. code-block:: console
-
-    aqt install-qt linux android 5.13.2 android_armv7 --autodesktop
-
-
-When aqtinstall downloads and installs packages, it updates package configurations
-such as prefix directory in ``bin/qt.conf``, and ``bin/qconfig.pri``
-to make it working well with installed directory.
-
-.. note::
-   It is your own task to set some environment variables to fit your platform, such as PATH, QT_PLUGIN_PATH, QML_IMPORT_PATH, and QML2_IMPORT_PATH. aqtinstall will never do it for you, in order not to break the installation of multiple versions.
-
-.. warning::
-   If you are using aqtinstall to install the ios version of Qt, please be aware that
-   there are compatibility issues between XCode 13+ and versions of Qt less than 6.2.4.
-   You may use aqtinstall to install older versions of Qt for ios, but the developers of
-   aqtinstall cannot guarantee that older versions will work on the most recent versions of MacOS.
-   Aqtinstall is tested for ios on MacOS 12 with Qt 6.2.4 and greater.
-   All earlier versions of Qt are expected not to function.
-
-Testimonies
------------
-
-Some projects utilize aqtinstall, and there are several articles and discussions
-
-* GitHub Actions: `install_qt`_
-
-* Docker image: `docker aqtinstall`_
-
-* Yet another comic reader: `YACReader`_  utilize on Azure-Pipelines
-
-.. _`install_qt`: https://github.com/jurplel/install-qt-action
-.. _`docker aqtinstall`: https://github.com/vslotman/docker-aqtinstall
-.. _`pyqt5-tools`: https://github.com/altendky/pyqt5-tools
-.. _`YACReader`: https://github.com/YACReader/yacreader
-
-
-
-* Contributor Nelson's blog article: `Fast and lightweight headless Qt Installer from Qt Mirrors - aqtinstall`_
-
-* Lostdomain.org blog: `Using Azure DevOps Pipelines with Qt`_
-
-* Wincak's Weblog: `Using Azure CI for cross-platform Linux and Windows Qt application builds`_
-
-* Qt Forum: `Automatic installation for Travis CI (or any other CI)`_
-
-* Qt Forum: `Qt silent, unattended install`_
-
-* Reddit: `Qt Maintenance tool now requires you to enter your company name`_
-
-* Qt Study group presentation: `Another Qt CLI installer`_
-
-
-.. _`Fast and lightweight headless Qt Installer from Qt Mirrors - aqtinstall`: https://mindflakes.com/posts/2019/06/02/fast-and-lightweight-headless-qt-installer-from-qt-mirrors-aqtinstall/
-.. _`Using Azure DevOps Pipelines with Qt`: https://lostdomain.org/2019/12/27/using-azure-devops-pipelines-with-qt/
-.. _`Using Azure CI for cross-platform Linux and Windows Qt application builds`: https://www.wincak.name/programming/using-azure-ci-for-cross-platform-linux-and-windows-qt-application-builds/
-.. _`Automatic installation for Travis CI (or any other CI)`: https://forum.qt.io/topic/114520/automatic-installation-for-travis-ci-or-any-other-ci/2
-.. _`Qt silent, unattended install`: https://forum.qt.io/topic/122185/qt-silent-unattended-install
-.. _`Qt Maintenance tool now requires you to enter your company name`: https://www.reddit.com/r/QtFramework/comments/grgrux/qt_maintenance_tool_now_requires_you_to_enter/
-.. _`Another Qt CLI installer`: https://www.slideshare.net/miurahr-nttdata/aqt-install-for-qt-tokyo-r-2-20196
+For details, see `Qt Licensing`_ and `Licenses used in Qt 6`_.
 
 
 History
 -------
 
-This program is originally shown in Kaidan project as a name `qli-installer`_.
-The ``aqtinstall`` project extend and improve it.
+This program originated in the Kaidan project under the name `qli-installer`_, and was extended by
+the `aqtinstall`_ project.
 
+
+.. _`aqtinstall`: https://github.com/miurahr/aqtinstall
+.. _`miurahr/aqtinstall`: https://github.com/miurahr/aqtinstall
+.. _`Releases`: https://github.com/omergoktas/aqtinstall/releases
+.. _`mise`: https://mise.jdx.dev
+.. _`mise-qt`: https://github.com/omergoktas/mise-qt
+.. _`mise-qt-creator`: https://github.com/omergoktas/mise-qt-creator
+.. _`ChangeLog`: docs/CHANGELOG.rst
+.. _`docs/`: docs/
+.. _`Read the Docs`: https://aqtinstall.readthedocs.io/en/latest/
+.. _`Qt Licensing`: https://doc.qt.io/qt-6/licensing.html
+.. _`Licenses used in Qt 6`: https://doc.qt.io/qt-6/licenses-used-in-qt.html
 .. _`qli-installer`: https://lnj.gitlab.io/post/qli-installer
