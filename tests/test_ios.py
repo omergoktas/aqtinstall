@@ -119,15 +119,42 @@ def test_ios_install_package_selection(ios_repository, mode):
 @pytest.mark.parametrize("arch", ["ios_device", "ios_simulator_arm64", "ios_simulator_x86_64"])
 def test_ios_mobile_patching(monkeypatch, tmp_path, arch):
     calls = []
-    for method in ("patch_qt_scripts", "patch_target_qt_conf", "patch_qdevice_file"):
-        monkeypatch.setattr(Updater, method, lambda self, *args, method=method: calls.append(method))
+    for method in (
+        "patch_qt_scripts",
+        "patch_target_qt_conf",
+        "patch_qdevice_file",
+        "make_qtconf",
+        "patch_cmake_files",
+        "patch_pri_files",
+        "patch_cmake_scripts",
+        "patch_qt_configure_module",
+        "restore_unix_permissions",
+        "patch_pkgconfig",
+        "patch_libtool",
+        "patch_prl",
+    ):
+        monkeypatch.setattr(Updater, method, lambda self, *args, _m=method, **kwargs: calls.append(_m))
 
-    def unexpected(*args):
-        pytest.fail("iOS must not use desktop patching")
+    def unexpected(*args, **kwargs):
+        pytest.fail("iOS must not use desktop-only patching")
 
-    monkeypatch.setattr(Updater, "make_qtconf", unexpected)
+    monkeypatch.setattr(Updater, "patch_qmake", unexpected)
+    monkeypatch.setattr(Updater, "make_qtenv2", unexpected)
     Updater.update(TargetConfig("6.12.0", "ios", arch, "mac"), tmp_path, "macos")
-    assert calls == ["patch_qt_scripts", "patch_target_qt_conf", "patch_qdevice_file"]
+    assert calls == [
+        "patch_qt_scripts",
+        "patch_target_qt_conf",
+        "patch_qdevice_file",
+        "make_qtconf",
+        "patch_cmake_files",
+        "patch_pri_files",
+        "patch_cmake_scripts",
+        "patch_qt_configure_module",
+        "restore_unix_permissions",
+        "patch_pkgconfig",
+        "patch_libtool",
+        "patch_prl",
+    ]
 
 
 @pytest.mark.parametrize(

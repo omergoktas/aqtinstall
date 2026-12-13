@@ -1418,3 +1418,21 @@ def test_list_versioned_extensions(monkeypatch, long_listing, qt_version, missin
 def test_known_extensions_versioning(qt_version):
     expected = {} if qt_version == "6.7.0" else {"qtpdf": Version("6.12.0"), "qtwebengine": Version("6.12.0")}
     assert QtRepoProperty.known_extensions(Version(qt_version)) == expected
+
+
+def test_get_versions_extensions_skips_unparseable_folder():
+    factory = MetadataFactory(ArchiveId("qt", "mac", "desktop"))
+    html = '<a href="qt6_6121/">qt6_6121/</a><a href="qt6_1/">qt6_1/</a>'
+    assert list(factory.get_versions_extensions(html, "qt")) == [
+        (Version("6.12.1"), ""),
+        (None, ""),
+    ]
+
+
+def test_android_extension_folder_uses_all_os_for_desktop_host():
+    archive_id = ArchiveId("qt", "linux", "android")
+    assert (
+        archive_id.to_extension_folder("qtpdf", Version("6.10.0"), "6100", "android_arm64_v8a")
+        == "online/qtsdkrepository/all_os/extensions/qtpdf/6100/qt6_6100_arm64_v8a/"
+    )
+    assert archive_id.to_extension_url(Version("6.12.1")) == "online/qtsdkrepository/all_os/extensions/"

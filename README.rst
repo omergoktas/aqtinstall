@@ -10,7 +10,7 @@ Windows, each on AMD64 and ARM64, which needs no Python: ``aqt-linux-amd64``, ``
 .. code-block:: toml
 
     [tools."github:omergoktas/aqtinstall"]
-    version = "4.4.3"
+    version = "4.5.0"
     bin = "aqt"
 
     [tools."github:omergoktas/aqtinstall".platforms]
@@ -25,7 +25,7 @@ Or install a version by its tag from this repository, which needs Python and git
 
 .. code-block:: console
 
-    pipx install git+https://github.com/omergoktas/aqtinstall@v4.4.3
+    pipx install git+https://github.com/omergoktas/aqtinstall@v4.5.0
 
 What it has that aqtinstall 3.3 does not:
 
@@ -40,6 +40,13 @@ What it has that aqtinstall 3.3 does not:
 - ``aqt install-qt --host-folder`` names the desktop Qt that an Android, iOS or WebAssembly Qt
   runs its tools from, such as ``msvc2022_arm64``, where aqt would otherwise guess, and on Windows
   always guess a MinGW build.
+- Post-install patching follows Qt's Maintenance Tool across desktop, cross-compiled and
+  ``--noarchives`` add-on installs (``qt.conf``, ``target_qt.conf``, CMake and ``.pri`` files,
+  ``qt-cmake`` wrappers, ``.prl``/``.pc``/``.la`` files, and Unix execute bits), pointing
+  ``qt.conf`` and ``target_qt.conf`` at ``Docs/Qt-<version>`` and ``Examples/Qt-<version>`` once
+  installed.
+- ``aqt list-qtcreator`` and ``aqt install-qtcreator`` list and install prebuilt Qt Creator
+  releases from Qt's ``official_releases`` and ``archive`` trees.
 - No ``aqtinstall.log`` is written unless ``AQT_LOG_FILE`` names one, and nothing is made in the home folder.
 - It knows the iOS kits of Qt 6.12.
 - It never uses an ``Updates.xml`` that it cannot check: when the file's checksum cannot be

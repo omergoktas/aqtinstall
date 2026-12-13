@@ -1261,9 +1261,13 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                         filename_7z="qtwebengine-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z",
                         update_xml_name="extensions.qtwebengine.681.win64_msvc2022_64",
                         contents=(
-                            PatchedFile(filename="lib/Qt6WebEngineCore.prl", unpatched_content="... qtwebengine ...\n"),
+                            PatchedFile(
+                                filename="lib/Qt6WebEngineCore.prl",
+                                unpatched_content="QMAKE_PRL_LIBS = -LC:/Users/qt/work/install/lib\n",
+                                patched_content="QMAKE_PRL_LIBS = -L$$[QT_INSTALL_LIBS]\n",
+                            ),
                         ),
-                        should_install=False,
+                        should_install=True,
                         extract_target="@TargetDir@/6.8.1/msvc2022_64",
                     ),
                 ],
@@ -1406,9 +1410,13 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                         filename_7z="qtwebengine-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-ARM64.7z",
                         update_xml_name="extensions.qtwebengine.6100.win64_msvc2022_arm64_cross_compiled",
                         contents=(
-                            PatchedFile(filename="lib/Qt6WebEngineCore.prl", unpatched_content="... qtwebengine ...\n"),
+                            PatchedFile(
+                                filename="lib/Qt6WebEngineCore.prl",
+                                unpatched_content="QMAKE_PRL_LIBS = -LC:/Users/qt/work/install/lib\n",
+                                patched_content="QMAKE_PRL_LIBS = -L$$[QT_INSTALL_LIBS]\n",
+                            ),
                         ),
-                        should_install=False,
+                        should_install=True,
                         extract_target="@TargetDir@/6.10.0/msvc2022_arm64",
                     ),
                 ],
@@ -1431,6 +1439,7 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                 r"INFO    : Patching .*/6.10.0/msvc2022_arm64/bin/qmake6.bat\n"
                 r"INFO    : Patching .*/6.10.0/msvc2022_arm64/bin/qtpaths6.bat\n"
                 r"INFO    : Patching .*/6.10.0/msvc2022_arm64/bin/target_qt.conf\n"
+                r"INFO    : Patching .*/6.10.0/msvc2022_arm64/lib/Qt6WebEngineCore.prl\n"
                 r"INFO    : Finished installation\n"
                 r"INFO    : Time elapsed: .* second"
             ),
@@ -1469,9 +1478,13 @@ def tool_archive(host: str, tool_name: str, variant: str, date: datetime = datet
                         filename_7z="qtwebengine-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-ARM64.7z",
                         update_xml_name="extensions.qtwebengine.6100.win64_msvc2022_arm64",
                         contents=(
-                            PatchedFile(filename="lib/Qt6WebEngineCore.prl", unpatched_content="... qtwebengine ...\n"),
+                            PatchedFile(
+                                filename="lib/Qt6WebEngineCore.prl",
+                                unpatched_content="QMAKE_PRL_LIBS = -LC:/Users/qt/work/install/lib\n",
+                                patched_content="QMAKE_PRL_LIBS = -L$$[QT_INSTALL_LIBS]\n",
+                            ),
                         ),
-                        should_install=False,
+                        should_install=True,
                         extract_target="@TargetDir@/6.10.0/msvc2022_arm64",
                     ),
                 ],
@@ -2387,6 +2400,10 @@ def test_installed_qt_tells_the_builds_and_their_modules(monkeypatch, tmp_path):
     # A part whose files are gone is not installed
     shutil.rmtree(tmp_path / "out" / "6.9.9" / "gcc_64" / "bin")
     assert installed_qt(out) == {"6.9.9/gcc_64": {"": False, "qtextra": True}}
+    # A part whose record lost the list of its files is not installed either, as install-qt sees it
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("qtextra-qml*.files"):
+        files_list.unlink()
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": False, "qtextra": False}}
 
 
 def test_uninstall_qt_removes_a_module_and_nothing_else(monkeypatch, tmp_path):
@@ -2545,3 +2562,42 @@ def test_uninstall_qt_refuses_when_a_staying_archive_has_no_list(monkeypatch, tm
         uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
     assert (qt / "lib" / "shared").read_bytes() == b"shared"
     assert (qt / "lib" / "libextra").exists()
+
+
+def test_uninstall_qt_removes_no_file_behind_a_link_that_leads_out_of_the_qt(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Making a link needs a right that a Windows user may lack")
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "victim").write_bytes(b"not Qt's")
+    (qt / "lib" / "ext").symlink_to(elsewhere)
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("qtextra.7z.*.files"):
+        files_list.write_text("6.9.9/gcc_64/lib/libextra\n6.9.9/gcc_64/lib/ext/victim\n", encoding="utf-8")
+    uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
+    assert not (qt / "lib" / "libextra").exists()
+    assert (elsewhere / "victim").read_bytes() == b"not Qt's"
+
+
+def test_uninstall_qt_removes_no_module_of_a_qt_that_is_a_link(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("Making a link needs a right that a Windows user may lack")
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    real = tmp_path / "real"
+    qt.rename(real)
+    qt.symlink_to(real)
+    with pytest.raises(CliInputError):
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
+    assert (real / "lib" / "libextra").read_bytes() == b"extra"
+    assert len(records_of(tmp_path)) == 6
+
+
+def test_install_installs_again_an_archive_whose_record_has_no_list_of_files(monkeypatch, tmp_path):
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
+    for files_list in (tmp_path / "out" / ".aqtinstall").glob("*.files"):
+        files_list.unlink()
+    tool = tmp_path / "out" / "6.9.9" / "gcc_64" / "bin" / "tool"
+    tool.write_bytes(b"changed")
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
+    assert tool.read_bytes() == b"a tool"
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]

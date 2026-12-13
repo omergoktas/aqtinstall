@@ -303,7 +303,9 @@ class ArchiveId:
 
     def to_extension_folder(self, module: str, version: Version, version_str: str, arch: str) -> str:
         extarch = arch
-        if self.host == "windows":
+        if arch.startswith("android"):
+            extarch = "qt{}_{}_{}".format(version.major, version_str, arch.replace("android_", "", 1))
+        elif self.host == "windows":
             extarch = arch.replace("win64_", "", 1).replace("_cross_compiled", "", 1)
         elif self.host == "windows_arm64":
             extarch = arch.replace("win64_", "", 1)
@@ -311,20 +313,23 @@ class ArchiveId:
             extarch = "x86_64"
         elif self.host == "linux_arm64":
             extarch = "arm64"
-        elif self.host == "all_os":
-            if arch.startswith("android"):
-                extarch = "qt{}_{}_{}".format(version.major, version_str, arch.replace("android_", "", 1))
 
+        osarch = "all_os" if self.target == "android" and version >= Version("6.7.0") else self.to_os_arch()
         return "online/qtsdkrepository/{osarch}/extensions/{ext}/{ver}/{extarch}/".format(
-            osarch=self.to_os_arch(),
+            osarch=osarch,
             ext=module,
             ver=version_str,
             extarch=extarch,
         )
 
-    def to_extension_url(self) -> str:
+    def to_extension_url(self, version: Optional[Version] = None) -> str:
+        osarch = (
+            "all_os"
+            if self.target == "android" and version is not None and version >= Version("6.7.0")
+            else self.to_os_arch()
+        )
         return "online/qtsdkrepository/{osarch}/extensions/".format(
-            osarch=self.to_os_arch(),
+            osarch=osarch,
         )
 
     def to_ifw_url(self) -> str:
@@ -351,7 +356,7 @@ class ArchiveId:
         if self.target == "ios" and version >= Version("6.12.0"):
             return sorted(ArchiveId.EXTENSIONS_IOS_QT6_12)
         if self.host == "windows" and version >= Version("6.11.0"):
-            return list(ArchiveId.EXTENSIONS_WIN_X64_QT6_11)
+            return sorted(ArchiveId.EXTENSIONS_WIN_X64_QT6_11)
         if self.target == "desktop" and QtRepoProperty.is_in_wasm_range(self.host, version):
             return ["", "wasm"]
         elif self.target == "desktop" and QtRepoProperty.is_in_wasm_range_special_65x_66x(self.host, version):
@@ -359,7 +364,7 @@ class ArchiveId:
         elif self.target == "wasm" and QtRepoProperty.is_in_wasm_threaded_range(version):
             return ["wasm_singlethread", "wasm_multithread"]
         elif self.target == "android" and version >= Version("6.0.0"):
-            return list(ArchiveId.EXTENSIONS_REQUIRED_ANDROID_QT6)
+            return sorted(ArchiveId.EXTENSIONS_REQUIRED_ANDROID_QT6)
         else:
             return [""]
 
@@ -1010,10 +1015,10 @@ class MetadataFactory:
                 components = folder.split("_", maxsplit=2)
                 ext = "" if len(components) < 3 else components[2]
                 ver = "" if len(components) < 2 else components[1]
-            return (
-                get_semantic_version(qt_ver=ver, is_preview="preview" in ext),
-                ext,
-            )
+            try:
+                return get_semantic_version(qt_ver=ver, is_preview="preview" in ext), ext
+            except ValueError:
+                return None, ext  # A folder that is not named after a version of Qt
 
         return map(
             folder_to_version_extension,
@@ -1072,7 +1077,7 @@ class MetadataFactory:
 
     def fetch_extension_versions(self, version: Version, extension: str) -> Dict[Version, str]:
         """Map independent extension versions to their repository directory names."""
-        root = posixpath.join(self.archive_id.to_extension_url(), extension, self._get_qt_version_str(version))
+        root = posixpath.join(self.archive_id.to_extension_url(version), extension, self._get_qt_version_str(version))
         html = self.fetch_http(root + "/", False)
         versions: Dict[Version, str] = {}
         for folder in sorted(set(self.iterate_folders(html, self.base_url))):

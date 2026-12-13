@@ -25,12 +25,16 @@
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 import posixpath
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import islice, zip_longest
 from logging import getLogger
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 from xml.etree.ElementTree import Element  # noqa
 
+from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 
 from aqt.exceptions import (
@@ -71,7 +75,8 @@ class QtPackage:
     version: Optional[Version] = field(default=None)
     # The add-on module the archive is part of, as `--modules` names it; empty for Qt itself
     module: str = ""
-    # How many archives its package has, the ones that `--archives` leaves out included
+    # How many archives of its package the install takes, which are all of them unless
+    # `--archives` names fewer
     archives_of_package: int = 0
     # The folder of the Qt build the archive is part of, under the output folder, such as
     # 6.12.0/gcc_arm64; empty for an archive that is no part of a Qt build
@@ -510,8 +515,11 @@ class QtArchives:
         if self.version < Version("6.8.0"):
             return None
         arch = self.arch
+        # android -> qt{major}_{version}_{abi}, whichever host was named
+        if arch.startswith("android"):
+            arch = "qt{}_{}_{}".format(self.version.major, self._version_str(), arch.replace("android_", "", 1))
         # windows -> strip win64_ and _cross_compiled
-        if self.os_name == "windows":
+        elif self.os_name == "windows":
             arch = arch.replace("win64_", "", 1).replace("_cross_compiled", "", 1)
         # windows_arm64 -> strip win64_
         elif self.os_name == "windows_arm64":
@@ -522,10 +530,6 @@ class QtArchives:
         # linux_arm64 -> arm64
         elif self.os_name == "linux_arm64":
             arch = "arm64"
-        # all_os + android -> qt{major}_{version}_{abi}
-        elif self.os_name == "all_os":
-            if arch.startswith("android"):
-                arch = "qt{}_{}_{}".format(self.version.major, self._version_str(), arch.replace("android_", "", 1))
         return arch
 
     def _collect_extension_update_xmls(self, os_segment: str) -> List[UpdateXmls]:
@@ -630,11 +634,9 @@ class QtArchives:
             )
 
             archives_of_package: List[QtPackage] = []
-            count_of_package = 0
             for archive, archive_install_path in zip_longest(
                 packageupdate.downloadable_archives, packageupdate.archive_install_paths, fillvalue=""
             ):
-                count_of_package += 1
                 archive_name = archive.split("-", maxsplit=1)[0]
                 if should_filter_archives and self.subarchives is not None and archive_name not in self.subarchives:
                     continue
@@ -659,7 +661,7 @@ class QtArchives:
                     )
                 )
             for qt_package in archives_of_package:
-                qt_package.archives_of_package = count_of_package
+                qt_package.archives_of_package = len(archives_of_package)
             self.archives.extend(archives_of_package)
 
     def _module_of(self, packageupdate: PackageUpdate, target_packages: ModuleToPackage) -> str:
@@ -779,9 +781,34 @@ class SrcDocExamplesArchives(QtArchives):
         """
         return TargetConfig("src_doc_examples", self.target, self.arch, self.os_name)
 
+    def _module_of(self, packageupdate: PackageUpdate, target_packages: ModuleToPackage) -> str:
+        """Returns the add-on module name for a doc/examples/src package, or empty for the base."""
+        module = target_packages.module_of(packageupdate.effective_name)
+        if module is not None:
+            return "" if module == self._base_module_name() else module
+        if packageupdate.is_base_package():
+            return ""
+        words = packageupdate.effective_name.split(".")
+        if self._version_str() in words:
+            words = words[words.index(self._version_str()) + 1 :]
+        if words and words[0] == self.flavor:
+            words = words[1:]
+        return ".".join(words)
+
+    def _collect_extension_update_xmls(self, os_segment: str) -> List[UpdateXmls]:
+        return []  # Extensions keep no src/doc/examples beside the main package here
+
     def _get_archives(self):
         name = f"qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
         self._get_archives_base(name)
+        if self.flavor == "doc" and self.subarchives and self.is_include_base_package:
+            found = {package.name for package in self.archives if not package.module}
+            unknown = [archive for archive in self.subarchives if archive not in found]
+            if unknown:
+                raise CliInputError(
+                    f"The documentation of Qt {self.version} has no archive named {', '.join(unknown)}.",
+                    suggested_action=[f"Please use 'aqt list-doc {self.os_name} {self.version}' to show its archives."],
+                )
 
     def help_msg(self, missing_modules: Optional[List[str]] = None) -> List[str]:
         _missing_modules: List[str] = missing_modules or []
@@ -910,3 +937,149 @@ class ToolArchives(QtArchives):
                     pkg_update_name=name,  # Redundant
                 )
             )
+
+
+class QtCreatorArchives:
+    """Resolve prebuilt Qt Creator archives from download.qt.io official_releases or archive."""
+
+    PLATFORMS: Dict[str, str] = {
+        "mac": "mac_x64",
+        "linux": "linux_x64",
+        "linux_arm64": "linux_arm64",
+        "windows": "windows_x64",
+        "windows_arm64": "windows_arm64",
+    }
+    ROOTS: Tuple[str, ...] = ("official_releases/qtcreator", "archive/qtcreator")
+    WINDOWS_ADDONS: Tuple[str, ...] = ("qtcreatorcdbext.7z", "wininterrupt.7z")
+
+    def __init__(
+        self,
+        os_name: str,
+        version_str: str,
+        base: str,
+        timeout: Tuple[float, float] = (5, 5),
+    ):
+        if os_name not in self.PLATFORMS:
+            raise CliInputError(f"Unsupported host '{os_name}' for Qt Creator.")
+        self.os_name = os_name
+        self.platform_dir = self.PLATFORMS[os_name]
+        self.version = Version(version_str)
+        self.base = base
+        self.timeout = timeout
+        self.logger = getLogger("aqt.archives")
+        self.archives: List[QtPackage] = []
+        self._get_archives()
+
+    @staticmethod
+    def _list_subdirs(html: str) -> List[str]:
+        soup = BeautifulSoup(html, "html.parser")
+        subdirs: List[str] = []
+        for link in soup.find_all("a", href=True):
+            href = str(link["href"])
+            parsed = urlparse(href)
+            if parsed.scheme or parsed.netloc or not parsed.path.endswith("/"):
+                continue
+            name = posixpath.normpath(parsed.path)
+            if "/" in name or name in (".", ".."):
+                continue
+            subdirs.append(name)
+        return subdirs
+
+    @classmethod
+    def list_versions(
+        cls,
+        base: str,
+        timeout: Tuple[float, float] = (5, 5),
+        include_archive: bool = False,
+    ) -> List[Version]:
+        roots = cls.ROOTS if include_archive else (cls.ROOTS[0],)
+        series_urls: List[str] = []
+        for root in roots:
+            root_url = posixpath.join(base, root) + "/"
+            html = getUrl(root_url, timeout)
+            for subdir in cls._list_subdirs(html):
+                if re.fullmatch(r"\d+\.\d+", subdir):
+                    series_urls.append(posixpath.join(base, root, subdir) + "/")
+
+        def fetch_series(url: str) -> List[Version]:
+            found: List[Version] = []
+            try:
+                series_html = getUrl(url, timeout)
+            except ArchiveDownloadError:
+                return found
+            for entry in cls._list_subdirs(series_html):
+                if re.fullmatch(r"\d+\.\d+\.\d+", entry):
+                    found.append(Version(entry))
+            return found
+
+        versions: Set[Version] = set()
+        if series_urls:
+            with ThreadPoolExecutor(max_workers=min(8, len(series_urls))) as pool:
+                for batch in pool.map(fetch_series, series_urls):
+                    versions.update(batch)
+        return sorted(versions)
+
+    def _get_archives(self) -> None:
+        series = f"{self.version.major}.{self.version.minor}"
+        found_dir: Optional[str] = None
+        available: Set[str] = set()
+        for root in self.ROOTS:
+            rel_dir = posixpath.join(root, series, str(self.version), "installer_source", self.platform_dir)
+            url = posixpath.join(self.base, rel_dir) + "/"
+            try:
+                html = getUrl(url, self.timeout)
+            except ArchiveDownloadError:
+                continue
+            soup = BeautifulSoup(html, "html.parser")
+            available = {
+                posixpath.basename(href)
+                for link in soup.find_all("a", href=True)
+                if (href := str(link["href"])).endswith(".7z")
+            }
+            found_dir = rel_dir
+            break
+
+        if found_dir is None:
+            raise ArchiveListError(
+                f"Failed to locate Qt Creator {self.version} for {self.os_name} ({self.platform_dir}) "
+                "under official_releases/qtcreator or archive/qtcreator."
+            )
+
+        if self.os_name == "mac":
+            main_archive = (
+                "qtcreator-signed.7z"
+                if "qtcreator-signed.7z" in available
+                else ("qtcreator.7z" if "qtcreator.7z" in available else None)
+            )
+        else:
+            main_archive = "qtcreator.7z" if "qtcreator.7z" in available else None
+
+        if main_archive is None:
+            raise ArchiveListError(
+                f"Qt Creator {self.version} has no prebuilt Qt Creator archive for {self.os_name} ({self.platform_dir}) "
+                f"at '{found_dir}'."
+            )
+
+        selected: List[str] = [main_archive]
+        if self.os_name in ("windows", "windows_arm64"):
+            for addon in self.WINDOWS_ADDONS:
+                if addon in available:
+                    selected.append(addon)
+
+        for archive in selected:
+            archive_path = posixpath.join(found_dir, archive)
+            self.archives.append(
+                QtPackage(
+                    name=f"qtcreator-{self.version}",
+                    base_url=self.base,
+                    archive_path=archive_path,
+                    archive=archive,
+                    archive_install_path="",
+                    package_desc=f"Qt Creator {self.version} ({self.platform_dir})",
+                    pkg_update_name=f"qtcreator.{self.version}.{self.platform_dir}",
+                    version=self.version,
+                )
+            )
+
+    def get_packages(self) -> List[QtPackage]:
+        return self.archives

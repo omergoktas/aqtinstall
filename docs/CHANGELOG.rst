@@ -13,6 +13,47 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v4.5.0`_ (13, Dec. 2026)
+=========================
+
+Added
+-----
+- ``aqt install-qtcreator`` and ``aqt list-qtcreator`` install and list prebuilt Qt Creator
+  releases from ``official_releases/qtcreator`` and ``archive/qtcreator`` (preferring
+  ``qtcreator-signed.7z`` on macOS and including ``qtcreatorcdbext.7z`` and ``wininterrupt.7z``
+  on Windows)
+
+Changed
+-------
+- Post-install patching in ``Updater.update()`` and ``--noarchives`` add-on installs now follows
+  Qt's Maintenance Tool across desktop and cross-compiled builds (``bin/qt.conf``,
+  ``libexec/qt.conf``, ``target_qt.conf``, ``lib/cmake/*.cmake``, ``mkspecs/*.pri``, ``qt-cmake``
+  wrappers, ``.prl``/``.pc``/``.la`` files, and Unix execute bits on scripts from Windows-built
+  archives)
+- A build's ``qt.conf`` and ``target_qt.conf`` name ``Docs/Qt-<version>`` and
+  ``Examples/Qt-<version>`` only when those folders exist, keeping the build's own ``doc`` and
+  ``examples`` folders otherwise, and ``install-doc`` / ``install-example`` update existing builds
+  of that version after extracting
+- ``install-doc --archives`` stops with an error when an archive name is not among the base
+  documentation archives
+- ``list-qt --arch`` prints Android and Windows 6.11+ architectures in deterministic sorted order
+
+Fixed
+-----
+- ``target_qt.conf`` now writes ``HostSpec=win32-arm64-msvc`` for Windows ARM64 MSVC hosts
+  (reading ``QT6_HOST_INFO_QMAKE_MKSPEC`` from the host kit's ``Qt6HostInfoConfig.cmake`` when
+  installed)
+- ``install-qt`` and ``list-qt`` now resolve Android extension folders under ``all_os/extensions``
+  whichever host is named
+- ``install-doc -m all`` and ``install-example -m all`` record each module's package under its
+  own module name instead of ``doc`` or ``examples``
+- ``list-installed`` and ``install-qt`` treat an archive record whose ``.files`` list is missing
+  as not installed, and a build installed with ``--archives`` records the number of archives taken
+  so ``list-installed`` lists it
+- ``uninstall-qt`` refuses to remove a module from a symlinked Qt folder and never follows a
+  symlink inside a Qt build out of the build's folder
+- Version listing skips unexpected non-version folders on the server instead of failing
+
 `v4.4.3`_ (29, Nov. 2026)
 =========================
 
@@ -656,7 +697,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.4.3...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.5.0...HEAD
+.. _v4.5.0: https://github.com/omergoktas/aqtinstall/compare/v4.4.3...v4.5.0
 .. _v4.4.3: https://github.com/omergoktas/aqtinstall/compare/v4.4.2...v4.4.3
 .. _v4.4.2: https://github.com/omergoktas/aqtinstall/compare/v4.4.1...v4.4.2
 .. _v4.4.1: https://github.com/omergoktas/aqtinstall/compare/v4.4.0...v4.4.1

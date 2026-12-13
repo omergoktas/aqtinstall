@@ -21,6 +21,7 @@ from aqt.exceptions import (
     ArchiveDownloadError,
     ArchiveListError,
     ChecksumDownloadFailure,
+    CliInputError,
     MissingChecksumError,
     NoPackageFound,
 )
@@ -521,12 +522,12 @@ def test_archives_weird_module_7z_name(
     qt_archives = make_archives_fn(subarchives, modules, is_include_base)
     archives = {pkg.archive for pkg in qt_archives.archives}
     assert archives == expect_archives
-    # A package counts all of its archives, the ones that --archives leaves out too, so that
-    # a part of Qt is never taken for the whole of it
+    # A package counts the archives the install takes, so a Qt installed with --archives
+    # counts as installed for list-installed
     if make_archives_fn is make_qt_archives:
         for pkg in qt_archives.archives:
             if pkg.archive == "qtbase-mingw.7z":
-                assert pkg.archives_of_package == 2
+                assert pkg.archives_of_package == 1
 
 
 def test_module_of_a_package_nobody_named(monkeypatch):
@@ -847,3 +848,36 @@ def test_probed_update_xml_without_checksum(monkeypatch, windows_5140_xml):
     # and finds nothing where the file does not exist
     monkeypatch.setattr("aqt.archives.getUrl", _no_file)
     assert qt_archives._download_update_xml("online/qtsdkrepository/some/Updates.xml", silent=True) is None
+
+
+def test_doc_archives_unknown_archive_raises(monkeypatch):
+    monkeypatch.setattr("aqt.archives.getUrl", lambda *args: qt_doc_5152_xml_weird_module)
+    monkeypatch.setattr(
+        "aqt.archives.get_hash",
+        lambda *args, **kwargs: hashlib.sha256(bytes(qt_doc_5152_xml_weird_module, "utf-8")).hexdigest(),
+    )
+    with pytest.raises(CliInputError) as error:
+        make_doc_archives(["tqtc", "bogus_doc"], [], True)
+    assert str(error.value) == "The documentation of Qt 5.15.2 has no archive named bogus_doc."
+    assert error.value.suggested_action == ["Please use 'aqt list-doc mac 5.15.2' to show its archives."]
+
+
+def test_doc_archives_all_modules_records_module_name(monkeypatch):
+    monkeypatch.setattr("aqt.archives.getUrl", lambda *args: qt_doc_5152_xml_weird_module)
+    monkeypatch.setattr(
+        "aqt.archives.get_hash",
+        lambda *args, **kwargs: hashlib.sha256(bytes(qt_doc_5152_xml_weird_module, "utf-8")).hexdigest(),
+    )
+    doc_archives = make_doc_archives([], ["all"], True)
+    by_archive = {pkg.archive: pkg.module for pkg in doc_archives.archives}
+    assert by_archive["tqtc-docs.7z"] == ""
+    assert by_archive["weird-qtcharts-docs.7z"] == "qtcharts"
+
+
+def test_android_extension_arch_for_desktop_host(monkeypatch):
+    xml = (Path(__file__).parent / "data" / "windows-5140-update.xml").read_text("utf-8")
+    monkeypatch.setattr("aqt.archives.getUrl", lambda *args, **kwargs: xml)
+    monkeypatch.setattr("aqt.archives.get_hash", lambda *args, **kwargs: hashlib.sha256(xml.encode()).hexdigest())
+    monkeypatch.setattr(QtArchives, "_get_archives", lambda self: None)
+    archives = QtArchives("linux", "android", "6.10.0", "android_arm64_v8a", Settings.baseurl)
+    assert archives._compute_extension_arch("all_os") == "qt6_6100_arm64_v8a"

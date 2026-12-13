@@ -26,6 +26,7 @@ import argparse
 import errno
 import gc
 import hashlib
+import itertools
 import json
 import multiprocessing
 import os
@@ -47,7 +48,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, MutableMapping, Optional, Set, Tuple, cast
 
 import aqt
-from aqt.archives import QtArchives, QtPackage, SrcDocExamplesArchives, ToolArchives
+from aqt.archives import QtArchives, QtCreatorArchives, QtPackage, SrcDocExamplesArchives, ToolArchives
 from aqt.commercial import CommercialInstaller
 from aqt.exceptions import (
     AqtException,
@@ -58,6 +59,7 @@ from aqt.exceptions import (
     CliInputError,
     CliKeyboardInterrupt,
     DiskAccessNotPermitted,
+    EmptyMetadata,
     OutOfDiskSpace,
     OutOfMemory,
 )
@@ -82,7 +84,16 @@ from aqt.helper import (
     share_connection_budget,
     share_servers_known,
 )
-from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, SimpleSpec, Version, show_list, suggested_follow_up
+from aqt.metadata import (
+    ArchiveId,
+    MetadataFactory,
+    QtRepoProperty,
+    SimpleSpec,
+    Version,
+    Versions,
+    show_list,
+    suggested_follow_up,
+)
 from aqt.updater import Updater, dir_for_version
 
 try:
@@ -131,6 +142,16 @@ class ListToolArgumentParser(ListArgumentParser):
     tool_version: str
 
 
+class ListQtCreatorArgParser(BaseArgumentParser):
+    """List-qtcreator command options"""
+
+    archive: bool
+    base: Optional[str]
+    timeout: Optional[float]
+    spec: Optional[str]
+    latest_version: bool
+
+
 class CommonInstallArgParser(BaseArgumentParser):
     """Install-*/install common arguments"""
 
@@ -177,6 +198,12 @@ class InstallToolArgParser(CommonInstallArgParser):
 
     tool_name: str
     tool_variant: Optional[str]
+
+
+class InstallQtCreatorArgParser(CommonInstallArgParser):
+    """Install-qtcreator arguments and options"""
+
+    version: str
 
 
 class Cli:
@@ -551,6 +578,8 @@ class Cli:
 
             if not nopatch:
                 Updater.update(target_config, base_path, expect_desktop_archdir)
+            else:
+                Updater.patch_modules(target_config, base_path, expect_desktop_archdir)
 
             # If autodesktop is enabled and we need a desktop installation, do it first
             if should_autoinstall and autodesk_arch is not None:
@@ -593,8 +622,8 @@ class Cli:
         self.show_aqt_version()
         if getattr(args, "target", None) is not None:
             self._warn_on_deprecated_parameter("target", args.target)
-        target = "desktop"  # The only valid target for src/doc/examples is "desktop"
         os_name = args.host
+        target = "qt" if os_name == "all_os" else "desktop"
         output_dir = args.outputdir
         if output_dir is None:
             base_dir = os.getcwd()
@@ -643,6 +672,10 @@ class Cli:
             run_installer(
                 srcdocexamples_archives.get_packages(), base_dir, sevenzip, keep, _archive_dest, dry_run=args.dry_run
             )
+            if args.dry_run:
+                return
+            if flavor in ("doc", "examples"):
+                Updater.update_doc_example_paths(Path(base_dir), Version(qt_version))
         self.logger.info("Finished installation")
 
     def run_install_src(self, args):
@@ -726,6 +759,54 @@ class Cli:
             with TemporaryDirectory() as temp_dir:
                 _archive_dest = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
                 run_installer(tool_archives.get_packages(), base_dir, sevenzip, keep, _archive_dest, dry_run=args.dry_run)
+        self.logger.info("Finished installation")
+        self.logger.info("Time elapsed: {time:.8f} second".format(time=time.perf_counter() - start_time))
+
+    def run_install_qtcreator(self, args: InstallQtCreatorArgParser):
+        """Run install-qtcreator subcommand"""
+        start_time = time.perf_counter()
+        self.show_aqt_version()
+        Cli._validate_version_str(args.version)
+        os_name = args.host
+        base_dir = os.getcwd() if args.outputdir is None else args.outputdir
+        keep: bool = args.keep or Settings.always_keep_archives
+        archive_dest: Optional[str] = args.archive_dest
+        sevenzip = self._set_sevenzip(args.external)
+        if args.base is not None:
+            if not self._check_mirror(args.base):
+                raise CliInputError(
+                    "The `--base` option requires a valid mirror URL.",
+                    should_show_help=True,
+                )
+            base = args.base
+        else:
+            base = Settings.baseurl
+        timeout = (
+            (args.timeout, args.timeout)
+            if args.timeout is not None
+            else (Settings.connection_timeout, Settings.response_timeout)
+        )
+        qtcreator_archives: QtCreatorArchives = retry_on_bad_connection(
+            lambda base_url: QtCreatorArchives(
+                os_name=os_name,
+                version_str=args.version,
+                base=base_url,
+                timeout=timeout,
+            ),
+            base,
+        )
+        with TemporaryDirectory() as temp_dir:
+            _archive_dest = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
+            run_installer(
+                qtcreator_archives.get_packages(),
+                base_dir,
+                sevenzip,
+                keep,
+                _archive_dest,
+                dry_run=args.dry_run,
+            )
+            if args.dry_run:
+                return
         self.logger.info("Finished installation")
         self.logger.info("Time elapsed: {time:.8f} second".format(time=time.perf_counter() - start_time))
 
@@ -853,7 +934,7 @@ class Cli:
         show_list(meta)
 
     def run_list_src_doc_examples(self, args: ListArgumentParser, cmd_type: str):
-        target = "desktop"
+        target = "qt" if args.host == "all_os" else "desktop"
         version = Cli._determine_qt_version(args.qt_version_spec, args.host, target, arch="")
         if version >= Version("6.7.0"):
             target = "qt"
@@ -866,6 +947,43 @@ class Cli:
             src_doc_examples_query=MetadataFactory.SrcDocExamplesQuery(cmd_type, version, is_fetch_modules),
         )
         show_list(meta)
+
+    def run_list_qtcreator(self, args: ListQtCreatorArgParser):
+        """Print available Qt Creator versions"""
+        if args.base is not None:
+            if not self._check_mirror(args.base):
+                raise CliInputError(
+                    "The `--base` option requires a valid mirror URL.",
+                    should_show_help=True,
+                )
+            base = args.base
+        else:
+            base = Settings.baseurl
+        timeout = (
+            (args.timeout, args.timeout)
+            if args.timeout is not None
+            else (Settings.connection_timeout, Settings.response_timeout)
+        )
+        spec = None
+        if args.spec is not None:
+            try:
+                spec = SimpleSpec(args.spec)
+            except ValueError as e:
+                raise CliInputError(f"Invalid version specification: '{args.spec}'.\n" + SimpleSpec.usage()) from e
+
+        versions = retry_on_bad_connection(
+            lambda base_url: QtCreatorArchives.list_versions(base_url, timeout=timeout, include_archive=args.archive),
+            base,
+        )
+        if spec is not None:
+            versions = [v for v in versions if v in spec]
+        if not versions:
+            raise EmptyMetadata("No Qt Creator versions available for this request.")
+        if args.latest_version:
+            print(versions[-1])
+            return
+        grouped = ((key, list(group)) for key, group in itertools.groupby(versions, lambda v: (v.major, v.minor)))
+        print(format(Versions((i, group) for i, (_, group) in enumerate(grouped))))
 
     def run_install_qt_commercial(self, args: InstallArgParser, print_version: Optional[bool] = True) -> None:
         """Execute commercial Qt installation"""
@@ -1099,6 +1217,20 @@ class Cli:
         )
         self._set_common_options(install_tool_parser)
 
+    def _set_install_qtcreator_parser(self, install_qtcreator_parser):
+        install_qtcreator_parser.set_defaults(func=self.run_install_qtcreator)
+        install_qtcreator_parser.add_argument(
+            "host",
+            choices=list(QtCreatorArchives.PLATFORMS.keys()),
+            help="host os name",
+        )
+        install_qtcreator_parser.add_argument(
+            "version",
+            metavar="VERSION",
+            help='Qt Creator version in the format of "21.0.0"',
+        )
+        self._set_common_options(install_qtcreator_parser)
+
     def _set_install_qt_commercial_parser(self, install_qt_commercial_parser: argparse.ArgumentParser) -> None:
         install_qt_commercial_parser.set_defaults(func=self.run_install_qt_commercial)
 
@@ -1291,6 +1423,12 @@ class Cli:
         )
         make_parser_it("install-tool", "Install tools.", self._set_install_tool_parser, None)
         make_parser_it(
+            "install-qtcreator",
+            "Install prebuilt Qt Creator from official_releases or archive.",
+            self._set_install_qtcreator_parser,
+            None,
+        )
+        make_parser_it(
             "install-qt-official",
             "Install Qt with official installer.",
             self._set_install_qt_commercial_parser,
@@ -1309,6 +1447,7 @@ class Cli:
         # Create list command parsers
         self._make_list_qt_parser(subparsers)
         self._make_list_tool_parser(subparsers)
+        self._make_list_qtcreator_parser(subparsers)
         make_parser_list_sde("list-doc", "List documentation archives available (use with install-doc)", "doc")
         make_parser_list_sde("list-example", "List example archives available (use with install-example)", "examples")
         make_parser_list_sde("list-src", "List source archives available (use with install-src)", "src")
@@ -1465,6 +1604,41 @@ class Cli:
             "On terminals wider than 95 characters, it also displays descriptions of each tool.",
         )
         list_parser.set_defaults(func=self.run_list_tool)
+
+    def _make_list_qtcreator_parser(self, subparsers: argparse._SubParsersAction):
+        list_parser: ListQtCreatorArgParser = subparsers.add_parser(
+            "list-qtcreator",
+            description="List available Qt Creator versions from official_releases (and optionally archive).",
+        )
+        list_parser.add_argument(
+            "--archive",
+            action="store_true",
+            help="Also include older releases from archive/qtcreator.",
+        )
+        list_parser.add_argument(
+            "-b",
+            "--base",
+            nargs="?",
+            help="Specify mirror base url such as https://download.qt.io.",
+        )
+        list_parser.add_argument(
+            "--timeout",
+            nargs="?",
+            type=float,
+            help="Specify connection timeout for download site.",
+        )
+        list_parser.add_argument(
+            "--spec",
+            type=str,
+            metavar="SPECIFICATION",
+            help='Filter output so that only versions matching the specification are printed (e.g. "21.0").',
+        )
+        list_parser.add_argument(
+            "--latest-version",
+            action="store_true",
+            help="Print only the newest version available.",
+        )
+        list_parser.set_defaults(func=self.run_list_qtcreator)
 
     def _make_common_parsers(self, subparsers: argparse._SubParsersAction) -> None:
         help_parser = subparsers.add_parser("help")
@@ -1885,13 +2059,15 @@ def _has_its_files(facts: Dict[str, Any], extracted_to: str) -> bool:
 
 
 def _is_installed(record: Path, extracted_to: str) -> bool:
-    """Tells whether the archive of `record` is installed: it was unpacked in full once, and the
-    files its record names are still where they were unpacked."""
+    """Tells whether the archive of `record` is installed: it was unpacked in full once, the list
+    of what it brought lies beside its record, and the files its record names are still where
+    they were unpacked. An archive without that list could not be uninstalled, so it counts as
+    not installed, and a later run installs it again and writes the list."""
     try:
         facts = json.loads(record.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(facts, dict) and _has_its_files(facts, extracted_to)
+    return isinstance(facts, dict) and _files_list_of(record).is_file() and _has_its_files(facts, extracted_to)
 
 
 def _write_whole(file: Path, text: str) -> None:
@@ -1954,12 +2130,13 @@ def installed_qt(output_dir: str) -> Dict[str, Dict[str, bool]]:
     """Returns the Qt builds that aqt installed into `output_dir`, each by its folder there, such
     as 6.12.0/gcc_arm64. A build has its parts by name, Qt itself under the empty name and every
     add-on module under its own, and for each part whether it is there in full: every archive of
-    its package has a record, and the files the records name are still there. A part that has
-    no record at all is not among them. Nothing is asked of a server."""
+    its package has a record with the list of its files beside it, and the files the records name
+    are still there, as for install-qt. A part that has no record at all is not among them.
+    Nothing is asked of a server."""
     parts: Dict[Tuple[str, str], List[int]] = {}
-    for _record, facts in _records_of_qt(output_dir):
+    for record, facts in _records_of_qt(output_dir):
         there, needed = parts.setdefault((facts["qt"], str(facts.get("module", ""))), [0, 0])
-        if _has_its_files(facts, os.path.join(output_dir, str(facts.get("into", "")))):
+        if _files_list_of(record).is_file() and _has_its_files(facts, os.path.join(output_dir, str(facts.get("into", "")))):
             there += 1
         try:
             needed = max(needed, int(facts.get("archives_of_package", 0)))
@@ -2018,14 +2195,14 @@ def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] =
             "aqt removes only what it installed itself."
         )
     qt_path = os.path.normpath(os.path.join(output_dir, qt_folder))
+    if os.path.islink(qt_path):
+        raise CliInputError(f"'{qt_path}' is a link to a folder. Remove the Qt it points to yourself.")
 
     def forget(record: Path) -> None:
         record.unlink(missing_ok=True)
         _files_list_of(record).unlink(missing_ok=True)
 
     if modules is None:
-        if os.path.islink(qt_path):
-            raise CliInputError(f"'{qt_path}' is a link to a folder. Remove the Qt it points to yourself.")
         if os.path.isdir(qt_path):
             _remove_folder(qt_path)
         for record, _facts in records:
@@ -2057,6 +2234,17 @@ def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] =
                     "a module shares with it. Install that Qt again, and then remove the module."
                 ) from e
     inside = qt_path + os.sep
+    real_qt = os.path.realpath(qt_path) + os.sep
+    parents_in_qt: Dict[str, bool] = {}
+
+    def lies_in_qt(path: str) -> bool:
+        """Tells whether `path` lies in the build's folder itself, and not behind a link in it
+        that leads out of it."""
+        parent = os.path.dirname(path)
+        if parent not in parents_in_qt:
+            parents_in_qt[parent] = (os.path.realpath(parent) + os.sep).startswith(real_qt)
+        return parents_in_qt[parent]
+
     for module in dict.fromkeys(modules):
         leaving = [(record, facts) for record, facts in records if facts.get("module") == module]
         if not leaving:
@@ -2073,7 +2261,7 @@ def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] =
                     "Install the module again, and then remove it."
                 ) from e
             for path in paths:
-                if not path.startswith(inside) or path in staying:
+                if not path.startswith(inside) or path in staying or not lies_in_qt(path):
                     continue
                 if os.path.islink(path) or os.path.isfile(path):
                     _remove_file(path)
