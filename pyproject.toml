@@ -57,13 +57,11 @@ dependencies = [
     "typing-extensions==4.16.0",
     "urllib3==2.8.0",
 ]
-dynamic = ["version", "readme"]
+readme = "README.md"
+dynamic = ["version"]
 
 [tool.setuptools]
 packages = ["aqt"]
-
-[tool.setuptools.dynamic]
-readme = {file = ["README.rst"]}
 
 [tool.setuptools.package-data]
 aqt = ["*.yml", "*.ini"]

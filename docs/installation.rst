@@ -8,9 +8,7 @@ Installation
 Standalone binary
 -----------------
 
-Download the binary for your platform from the `GitHub releases`_ page
-(``aqt-linux-amd64``, ``aqt-linux-arm64``, ``aqt-macos-amd64``, ``aqt-macos-arm64``,
-``aqt-windows-amd64.exe``, or ``aqt-windows-arm64.exe``). No Python installation is required.
+Download the binary for your platform from `GitHub releases`_ (no Python required).
 
 .. _`GitHub releases`: https://github.com/omergoktas/aqtinstall/releases
 
@@ -29,11 +27,7 @@ Requirements (from source)
 Install from source
 -------------------
 
-This fork is not published on PyPI. Install a tagged release with ``pipx`` or ``pip``:
-
-.. code-block:: bash
-
-    $ pipx install git+https://github.com/omergoktas/aqtinstall@v4.5.0
+This fork is not published on PyPI. Install a tagged release with ``pip``:
 
 .. code-block:: bash
 
