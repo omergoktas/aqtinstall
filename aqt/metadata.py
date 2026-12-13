@@ -301,6 +301,12 @@ class ArchiveId:
             ),
         )
 
+    def to_version_os_arch(self, version: Optional[Version] = None) -> str:
+        # Qt keeps Android 6.7 and newer only under all_os, whichever desktop host is named
+        if self.target == "android" and version is not None and version >= Version("6.7.0"):
+            return "all_os"
+        return self.to_os_arch()
+
     def to_extension_folder(self, module: str, version: Version, version_str: str, arch: str) -> str:
         extarch = arch
         if arch.startswith("android"):
@@ -314,22 +320,16 @@ class ArchiveId:
         elif self.host == "linux_arm64":
             extarch = "arm64"
 
-        osarch = "all_os" if self.target == "android" and version >= Version("6.7.0") else self.to_os_arch()
         return "online/qtsdkrepository/{osarch}/extensions/{ext}/{ver}/{extarch}/".format(
-            osarch=osarch,
+            osarch=self.to_version_os_arch(version),
             ext=module,
             ver=version_str,
             extarch=extarch,
         )
 
     def to_extension_url(self, version: Optional[Version] = None) -> str:
-        osarch = (
-            "all_os"
-            if self.target == "android" and version is not None and version >= Version("6.7.0")
-            else self.to_os_arch()
-        )
         return "online/qtsdkrepository/{osarch}/extensions/".format(
-            osarch=osarch,
+            osarch=self.to_version_os_arch(version),
         )
 
     def to_ifw_url(self) -> str:
@@ -337,9 +337,9 @@ class ArchiveId:
             osarch=self.to_os_arch(),
         )
 
-    def to_url(self) -> str:
+    def to_url(self, version: Optional[Version] = None) -> str:
         return "online/qtsdkrepository/{osarch}/{target}/".format(
-            osarch=self.to_os_arch(),
+            osarch=self.to_version_os_arch(version),
             target=self.target,
         )
 
@@ -355,7 +355,7 @@ class ArchiveId:
     def all_extensions(self, version: Version) -> List[str]:
         if self.target == "ios" and version >= Version("6.12.0"):
             return sorted(ArchiveId.EXTENSIONS_IOS_QT6_12)
-        if self.host == "windows" and version >= Version("6.11.0"):
+        if self.host == "windows" and self.target == "desktop" and version >= Version("6.11.0"):
             return sorted(ArchiveId.EXTENSIONS_WIN_X64_QT6_11)
         if self.target == "desktop" and QtRepoProperty.is_in_wasm_range(self.host, version):
             return ["", "wasm"]
@@ -826,7 +826,7 @@ class MetadataFactory:
             modules: Dict[str, Dict[str, str]] = {}
             folder = self.archive_id.to_folder(version, qt_ver_str, extension)
             try:
-                modules = self._fetch_module_metadata(folder)
+                modules = self._fetch_module_metadata(folder, version=version)
             except ArchiveDownloadError as e:
                 if extension == "":
                     raise
@@ -1045,19 +1045,24 @@ class MetadataFactory:
         )
         return f"{version.major}{version.minor}{patch}"
 
-    def _fetch_module_metadata(self, folder: str, predicate: Optional[Callable[[Element], bool]] = None):
+    def _fetch_module_metadata(
+        self,
+        folder: str,
+        predicate: Optional[Callable[[Element], bool]] = None,
+        version: Optional[Version] = None,
+    ):
         # For IFW, variants live under 'ifw/<variant>'.
         if folder == "tools_ifw":
             html_doc = self.fetch_http(self.archive_id.to_ifw_url(), False)
             folders = list(self.iterate_folders(html_doc, self.base_url, filter_category="tools_ifw_"))
-            to_url = self.archive_id.to_ifw_url
+            repo_url = self.archive_id.to_ifw_url()
         else:
             folders = [folder]
-            to_url = self.archive_id.to_url
+            repo_url = self.archive_id.to_url(version)
 
         result: Dict[str, Dict[str, str]] = {}
         for folder in folders:
-            rest_of_url = posixpath.join(to_url(), folder, "Updates.xml")
+            rest_of_url = posixpath.join(repo_url, folder, "Updates.xml")
             xml = self.fetch_http(rest_of_url) if not Settings.ignore_hash else self.fetch_http(rest_of_url, False)
             result.update(
                 xml_to_modules(
@@ -1120,7 +1125,9 @@ class MetadataFactory:
         qt_ver_str = self._get_qt_version_str(version)
         # Example: re.compile(r"^(preview\.)?qt\.(qt5\.)?590\.(.+)$")
         pattern = re.compile(r"^(preview\.)?qt\.(qt" + str(version.major) + r"\.)?" + qt_ver_str + r"\.(.+)$")
-        modules_meta = self._fetch_module_metadata(self.archive_id.to_folder(version, qt_ver_str, extension))
+        modules_meta = self._fetch_module_metadata(
+            self.archive_id.to_folder(version, qt_ver_str, extension), version=version
+        )
 
         def to_module_arch(name: str) -> Tuple[Optional[str], Optional[str]]:
             _match = pattern.match(name)
@@ -1170,7 +1177,9 @@ class MetadataFactory:
         def matches_arch(element: Element) -> bool:
             return bool(pattern.match(effective_package_name(MetadataFactory.require_text(element, "Name"))))
 
-        modules_meta = self._fetch_module_metadata(self.archive_id.to_folder(version, qt_ver_str, extension), matches_arch)
+        modules_meta = self._fetch_module_metadata(
+            self.archive_id.to_folder(version, qt_ver_str, extension), matches_arch, version=version
+        )
         m: Dict[str, Dict[str, str]] = {}
         for key, value in modules_meta.items():
             match = pattern.match(key)
@@ -1232,7 +1241,7 @@ class MetadataFactory:
         predicate = no_modules if not modules else all_modules if "all" in modules else specify_modules
         try:
             mod_metadata = self._fetch_module_metadata(
-                self.archive_id.to_folder(version, qt_version_str, extension), predicate=predicate
+                self.archive_id.to_folder(version, qt_version_str, extension), predicate=predicate, version=version
             )
         except (AttributeError, ValueError) as e:
             raise ArchiveListError(f"Downloaded metadata is corrupted. {e}") from e

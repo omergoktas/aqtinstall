@@ -1365,7 +1365,7 @@ def test_list_versioned_extensions(monkeypatch, long_listing, qt_version, missin
     threshold = Version(versioned_since) if versioned_since else None
     is_versioned = threshold is not None and Version(qt_version) >= threshold
     monkeypatch.setattr(QtRepoProperty, "known_extensions", lambda version: {"qtwebengine": threshold, "qtdummyext": None})
-    monkeypatch.setattr(factory, "_fetch_module_metadata", lambda *args: {})
+    monkeypatch.setattr(factory, "_fetch_module_metadata", lambda *args, **kwargs: {})
     requested = []
 
     def fetch_http(url, checksum):
@@ -1436,3 +1436,26 @@ def test_android_extension_folder_uses_all_os_for_desktop_host():
         == "online/qtsdkrepository/all_os/extensions/qtpdf/6100/qt6_6100_arm64_v8a/"
     )
     assert archive_id.to_extension_url(Version("6.12.1")) == "online/qtsdkrepository/all_os/extensions/"
+
+
+@pytest.mark.parametrize("host", ("linux", "mac", "windows"))
+def test_list_qt_android_from_desktop_host_reads_all_os(monkeypatch, capsys, host: str):
+    xmltext = (Path(__file__).parent / "data" / "windows-620-android-armv7-update.xml").read_text("utf-8")
+    fetched: List[str] = []
+
+    def _mock_fetch_http(_, rest_of_url, *args, **kwargs) -> str:
+        fetched.append(rest_of_url)
+        match = re.search(r"/qt6_6121_(?P<arch>\w+)/Updates\.xml$", rest_of_url)
+        if not match:
+            return ""
+        return xmltext.replace("qt6.620", "qt6.6121").replace("armv7", match.group("arch"))
+
+    monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
+
+    assert Cli().run(["list-qt", host, "android", "--arch", "6.12.1"]) == 0
+    assert set(capsys.readouterr().out.split()) == {"android_arm64_v8a", "android_armv7", "android_x86", "android_x86_64"}
+
+    assert Cli().run(["list-qt", host, "android", "--modules", "6.12.1", "android_arm64_v8a"]) == 0
+    assert "qtcharts" in capsys.readouterr().out.split()
+
+    assert fetched and all(url.startswith("online/qtsdkrepository/all_os/") for url in fetched), fetched
