@@ -13,6 +13,16 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v4.5.2`_ (13, Dec. 2026)
+=========================
+
+Fixed
+-----
+- ``list-qt``'s version listing, ``--latest-version``, ``--spec`` and ``latest``, and
+  ``install-qt``'s version spec, take Android 6.7 and newer from ``all_os`` whichever desktop host
+  is named, where they stopped at 6.7.3, so ``latest`` meant 6.7.3, or 6.6.3 with an
+  architecture, and a spec such as ``>=6.8`` found nothing
+
 `v4.5.1`_ (13, Dec. 2026)
 =========================
 
@@ -25,7 +35,8 @@ Fixed
 -----
 - ``list-qt --arch``, ``--modules``, ``--long-modules`` and ``--archives`` read Android 6.7 and
   newer from ``all_os`` whichever desktop host is named, as 4.5.0 said they did, where they asked
-  the host's own ``android`` folder, which Qt stopped filling after 6.6.3
+  the host's own ``android`` folder, which holds 6.7 only nested in a layout aqt does not read and
+  nothing after it
 - ``list-qt windows android --arch`` lists Android's architectures for Qt 6.11 and newer instead
   of Windows' desktop ones
 
@@ -713,7 +724,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.5.1...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.5.2...HEAD
+.. _v4.5.2: https://github.com/omergoktas/aqtinstall/compare/v4.5.1...v4.5.2
 .. _v4.5.1: https://github.com/omergoktas/aqtinstall/compare/v4.5.0...v4.5.1
 .. _v4.5.0: https://github.com/omergoktas/aqtinstall/compare/v4.4.3...v4.5.0
 .. _v4.4.3: https://github.com/omergoktas/aqtinstall/compare/v4.4.2...v4.4.3

@@ -31,7 +31,7 @@ This fork is not published on PyPI. Install a tagged release with ``pip``:
 
 .. code-block:: bash
 
-    $ pip install git+https://github.com/omergoktas/aqtinstall@v4.5.1
+    $ pip install git+https://github.com/omergoktas/aqtinstall@v4.5.2
 
 
 Command changes

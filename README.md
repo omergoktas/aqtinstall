@@ -11,7 +11,7 @@ Download the standalone binary for your platform from [Releases](https://github.
 Or install from source (Python 3.12+ and git):
 
 ```sh
-pip install git+https://github.com/omergoktas/aqtinstall@v4.5.1
+pip install git+https://github.com/omergoktas/aqtinstall@v4.5.2
 ```
 
 If you use [mise](https://mise.jdx.dev), you can also install Qt or Qt Creator via [mise-qt](https://github.com/omergoktas/mise-qt) and [mise-qt-creator](https://github.com/omergoktas/mise-qt-creator), or pull a release binary directly with `github:omergoktas/aqtinstall`.
