@@ -1459,3 +1459,23 @@ def test_list_qt_android_from_desktop_host_reads_all_os(monkeypatch, capsys, hos
     assert "qtcharts" in capsys.readouterr().out.split()
 
     assert fetched and all(url.startswith("online/qtsdkrepository/all_os/") for url in fetched), fetched
+
+
+@pytest.mark.parametrize("host, host_folder", (("linux", "linux_x64"), ("mac", "mac_x64"), ("windows", "windows_x86")))
+def test_list_qt_android_versions_from_desktop_host_include_all_os(monkeypatch, host: str, host_folder: str):
+    def listing(*folders: str) -> str:
+        return "".join(f'<a href="{folder}/">{folder}/</a>' for folder in folders)
+
+    pages = {
+        f"online/qtsdkrepository/{host_folder}/android/": listing("qt6_663", "qt6_663_arm64_v8a", "qt6_7_3"),
+        "online/qtsdkrepository/all_os/android/": listing("qt6_673_arm64_v8a", "qt6_680", "qt6_6121"),
+    }
+    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, url, *args, **kwargs: pages[url])
+
+    versions = MetadataFactory(ArchiveId("qt", host, "android")).fetch_versions("arm64_v8a")
+    assert [str(v) for v in versions.flattened()] == ["6.6.3", "6.7.3", "6.8.0", "6.12.1"]
+    assert str(versions.latest()) == "6.12.1"
+
+    spec = SimpleSpec(">=6.8")
+    found = MetadataFactory(ArchiveId("qt", host, "android"), spec=spec).fetch_versions("arm64_v8a")
+    assert [str(v) for v in found.flattened()] == ["6.8.0", "6.12.1"]

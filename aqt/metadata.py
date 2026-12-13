@@ -302,7 +302,7 @@ class ArchiveId:
         )
 
     def to_version_os_arch(self, version: Optional[Version] = None) -> str:
-        # Qt keeps Android 6.7 and newer only under all_os, whichever desktop host is named
+        # all_os holds Android 6.7 flat and 6.8 on alone; the hosts' folders hold 6.7 nested, where to_folder() never looks
         if self.target == "android" and version is not None and version >= Version("6.7.0"):
             return "all_os"
         return self.to_os_arch()
@@ -848,20 +848,31 @@ class MetadataFactory:
         return arches
 
     def fetch_versions(self, extension: str = "") -> Versions:
-        def match_any_ext(ver: Version) -> bool:
+        def match_any_ext(archive_id: ArchiveId, ver: Version) -> bool:
             return (
-                self.archive_id.host == "all_os"
-                and self.archive_id.target in ArchiveId.TARGETS_FOR_HOST["all_os"]
+                archive_id.host == "all_os"
+                and archive_id.target in ArchiveId.TARGETS_FOR_HOST["all_os"]
                 and ver >= Version("6.7.0")
             )
 
-        def filter_by(ver: Version, ext: str) -> bool:
-            return (self.spec is None or ver in self.spec) and (ext == extension or match_any_ext(ver))
+        def filter_by(archive_id: ArchiveId, ver: Version, ext: str) -> bool:
+            return (self.spec is None or ver in self.spec) and (ext == extension or match_any_ext(archive_id, ver))
 
-        versions_extensions = self.get_versions_extensions(
-            self.fetch_http(self.archive_id.to_url(), False), self.archive_id.category
-        )
-        versions = sorted({ver for ver, ext in versions_extensions if ver is not None and filter_by(ver, ext)})
+        def listed(archive_id: ArchiveId) -> List[Tuple[ArchiveId, Version, str]]:
+            html_doc = self.fetch_http(archive_id.to_url(), False)
+            return [
+                (archive_id, ver, ext)
+                for ver, ext in self.get_versions_extensions(html_doc, archive_id.category)
+                if ver is not None
+            ]
+
+        sources = listed(self.archive_id)
+        if self.archive_id.target == "android" and self.archive_id.host != "all_os":
+            # Lookups read Android 6.7 and newer from all_os (to_version_os_arch), so list them from there too
+            cutoff = Version("6.7.0")
+            all_os = ArchiveId(self.archive_id.category, "all_os", "android")
+            sources = [s for s in sources if s[1] < cutoff] + [s for s in listed(all_os) if s[1] >= cutoff]
+        versions = sorted({ver for archive_id, ver, ext in sources if filter_by(archive_id, ver, ext)})
         grouped = cast(Iterable[Tuple[int, Iterable[Version]]], itertools.groupby(versions, lambda version: version.minor))
 
         return Versions(grouped)
