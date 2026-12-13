@@ -13,6 +13,22 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v4.5.1`_ (13, Dec. 2026)
+=========================
+
+Changed
+-------
+- The README is Markdown and describes the standalone programs and how the fork differs from
+  upstream
+
+Fixed
+-----
+- ``list-qt --arch``, ``--modules``, ``--long-modules`` and ``--archives`` read Android 6.7 and
+  newer from ``all_os`` whichever desktop host is named, as 4.5.0 said they did, where they asked
+  the host's own ``android`` folder, which Qt stopped filling after 6.6.3
+- ``list-qt windows android --arch`` lists Android's architectures for Qt 6.11 and newer instead
+  of Windows' desktop ones
+
 `v4.5.0`_ (13, Dec. 2026)
 =========================
 
@@ -697,7 +713,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.5.0...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.5.1...HEAD
+.. _v4.5.1: https://github.com/omergoktas/aqtinstall/compare/v4.5.0...v4.5.1
 .. _v4.5.0: https://github.com/omergoktas/aqtinstall/compare/v4.4.3...v4.5.0
 .. _v4.4.3: https://github.com/omergoktas/aqtinstall/compare/v4.4.2...v4.4.3
 .. _v4.4.2: https://github.com/omergoktas/aqtinstall/compare/v4.4.1...v4.4.2
