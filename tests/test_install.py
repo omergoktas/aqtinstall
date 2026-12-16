@@ -2,6 +2,7 @@ import errno
 import hashlib
 import logging
 import os
+import pickle
 import posixpath
 import re
 import shutil
@@ -22,9 +23,15 @@ import py7zr
 import pytest
 
 from aqt.archives import QtPackage
-from aqt.exceptions import ArchiveDownloadError, ArchiveExtractionError, CliInputError
+from aqt.exceptions import (
+    ArchiveDownloadError,
+    ArchiveExtractionError,
+    CliInputError,
+    DiskAccessNotPermitted,
+    FileInUseError,
+)
 from aqt.helper import Settings
-from aqt.installer import SEVENZIP_SIGNATURE, Cli, installed_qt, installer, uninstall_qt
+from aqt.installer import SEVENZIP_SIGNATURE, Cli, installed_qt, installer, run_installer, uninstall_qt
 
 
 class MockMultiprocessingContext:
@@ -1848,6 +1855,13 @@ def test_install_nonexistent_archives(monkeypatch, capsys, cmd, xml_file: Option
     assert actual == expected, "{0} != {1}".format(actual, expected)
 
 
+def file_in_use_error(filename: str) -> PermissionError:
+    """The error Windows gives for a file that another program holds open"""
+    error = PermissionError(errno.EACCES, "The process cannot access the file", filename)
+    error.winerror = 32
+    return error
+
+
 @pytest.mark.parametrize(
     "exception, settings_file, expect_end_msg, expect_return",
     (
@@ -1856,7 +1870,7 @@ def test_install_nonexistent_archives(monkeypatch, capsys, cmd, xml_file: Option
             "../aqt/settings.ini",
             "===========================PLEASE FILE A BUG REPORT===========================\n"
             "You have discovered a bug in aqt.\n"
-            "Please file a bug report at https://github.com/miurahr/aqtinstall/issues\n"
+            "Please file a bug report at https://github.com/omergoktas/aqtinstall/issues\n"
             "Please remember to include a copy of this program's output in your report.",
             Cli.UNHANDLED_EXCEPTION_CODE,
         ),
@@ -1905,7 +1919,7 @@ def test_install_nonexistent_archives(monkeypatch, capsys, cmd, xml_file: Option
             "../aqt/settings.ini",
             "===========================PLEASE FILE A BUG REPORT===========================\n"
             "You have discovered a bug in aqt.\n"
-            "Please file a bug report at https://github.com/miurahr/aqtinstall/issues\n"
+            "Please file a bug report at https://github.com/omergoktas/aqtinstall/issues\n"
             "Please remember to include a copy of this program's output in your report.",
             Cli.UNHANDLED_EXCEPTION_CODE,
         ),
@@ -1915,6 +1929,27 @@ def test_install_nonexistent_archives(monkeypatch, capsys, cmd, xml_file: Option
             "WARNING : Caught PermissionError, terminating installer workers\n"
             f"ERROR   : Failed to write to base directory at {os.getcwd()}\n"
             "==============================Suggested follow-up:==============================\n"
+            "* Check that the destination is writable and does not already contain files owned by another user.",
+            1,
+        ),
+        (
+            PermissionError(errno.EACCES, "Permission denied", "/qt/6.1.0/mingw81_64/bin/Qt6Core.dll"),
+            "../aqt/settings.ini",
+            "WARNING : Caught PermissionError, terminating installer workers\n"
+            f"ERROR   : Failed to write to base directory at {os.getcwd()}: "
+            "Permission denied: '/qt/6.1.0/mingw81_64/bin/Qt6Core.dll'\n"
+            "==============================Suggested follow-up:==============================\n"
+            "* Check that the destination is writable and does not already contain files owned by another user.",
+            1,
+        ),
+        (
+            file_in_use_error("C:/Qt/6.1.0/mingw81_64/bin/Qt6Core.dll"),
+            "../aqt/settings.ini",
+            "WARNING : Caught PermissionError, terminating installer workers\n"
+            f"ERROR   : Failed to write to base directory at {os.getcwd()}: "
+            "The file is in use by another program: 'C:/Qt/6.1.0/mingw81_64/bin/Qt6Core.dll'\n"
+            "==============================Suggested follow-up:==============================\n"
+            "* Close the program that uses the file, such as a running Qt app or Qt Creator.\n"
             "* Check that the destination is writable and does not already contain files owned by another user.",
             1,
         ),
@@ -2251,6 +2286,21 @@ def install_one_file_archive(monkeypatch, folder: Path, qt_package: QtPackage, *
     return happened
 
 
+def test_install_installer_leaves_an_archive_another_install_still_unpacks(monkeypatch, tmp_path):
+    qt_package = make_one_file_archive(tmp_path)
+    unlink = os.unlink
+
+    def shared(path, *args, **kwargs) -> None:
+        if str(path).endswith(qt_package.archive):
+            raise file_in_use_error(str(path))
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr("aqt.installer.os.unlink", shared)
+    assert install_one_file_archive(monkeypatch, tmp_path, qt_package) == ["downloaded"]
+    assert (tmp_path / "out" / "6.9.9" / "gcc_64" / "bin" / "tool").read_bytes() == b"a tool"
+    assert (tmp_path / qt_package.archive).exists()
+
+
 def test_install_installer_passes_over_an_archive_installed_already(monkeypatch, tmp_path):
     qt_package = make_one_file_archive(tmp_path)
     tool = tmp_path / "out" / "6.9.9" / "gcc_64" / "bin" / "tool"
@@ -2482,6 +2532,99 @@ def test_uninstall_qt_removes_a_whole_qt(monkeypatch, tmp_path):
         uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64")
     assert "aqt removes only what it installed itself" in str(error.value)
     assert qt.exists()
+
+
+def test_uninstall_qt_that_fails_halfway_leaves_the_rest_counted_as_not_installed(monkeypatch, tmp_path):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    out = str(tmp_path / "out")
+
+    def in_use(path: str) -> None:
+        raise file_in_use_error(path)
+
+    monkeypatch.setattr("aqt.installer._remove_file", in_use)
+    with pytest.raises(DiskAccessNotPermitted) as error:
+        uninstall_qt(out, "6.9.9/gcc_64", ["qtextra"])
+    assert f"Failed to remove qtextra from {qt}: The file is in use by another program: '{qt}" in format(error.value)
+    assert (qt / "lib" / "libextra").exists()
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True}}
+
+    monkeypatch.setattr("aqt.installer._remove_folder", in_use)
+    with pytest.raises(DiskAccessNotPermitted) as error:
+        uninstall_qt(out, "6.9.9/gcc_64")
+    assert f"Failed to remove Qt from {qt}: The file is in use by another program: '{qt}'" in format(error.value)
+    assert (qt / "bin" / "tool").exists()
+    assert records_of(tmp_path) == []
+    assert installed_qt(out) == {}
+
+
+def test_uninstall_qt_of_two_modules_keeps_the_second_when_the_first_fails(monkeypatch, tmp_path):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    install_archive(monkeypatch, tmp_path, "qtother", {"6.9.9/gcc_64/lib/libother": b"other"}, module="qtother")
+    out = str(tmp_path / "out")
+
+    def in_use_for_qtextra(path: str) -> None:
+        if "libextra" in path:
+            raise file_in_use_error(path)
+        os.remove(path)
+
+    monkeypatch.setattr("aqt.installer._remove_file", in_use_for_qtextra)
+    with pytest.raises(DiskAccessNotPermitted):
+        uninstall_qt(out, "6.9.9/gcc_64", ["qtextra", "qtother"])
+    assert (qt / "lib" / "libother").exists()
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json", "qtother.files", "qtother.json"]
+
+
+def test_installer_tells_a_file_in_use_apart_for_the_main_process(monkeypatch):
+    def in_use(*args, **kwargs) -> None:
+        raise file_in_use_error("C:/Qt/6.9.9/msvc2022_64/bin/Qt6Core.dll")
+
+    monkeypatch.setattr("aqt.installer._install_archive", in_use)
+    with pytest.raises(FileInUseError) as error:
+        installer()
+    # As it reaches the main process from a worker, without Windows' own error code
+    crossed = pickle.loads(pickle.dumps(error.value))
+    assert type(crossed) is FileInUseError and getattr(crossed, "winerror", None) is None
+    message = format(DiskAccessNotPermitted.naming_the_file("Failed to write", crossed))
+    assert "The file is in use by another program: 'C:/Qt/6.9.9/msvc2022_64/bin/Qt6Core.dll'" in message
+
+    def denied(*args, **kwargs) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied", "/opt/qt")
+
+    monkeypatch.setattr("aqt.installer._install_archive", denied)
+    with pytest.raises(PermissionError) as error:
+        installer()
+    assert type(error.value) is PermissionError
+
+
+def test_run_installer_dry_run_lists_only_what_is_not_installed(monkeypatch, tmp_path, capsys):
+    installed = make_one_file_archive(tmp_path)
+    install_one_file_archive(monkeypatch, tmp_path, installed)
+    missing = QtPackage(
+        "qtextra", "base_url", "online/qtsdkrepository/extra.7z", "extra.7z", "", "package_desc", "pkg_update_name"
+    )
+    Cli()._setup_settings()
+    run_installer([installed, missing], str(tmp_path / "out"), None, False, tmp_path, dry_run=True)
+    err = capsys.readouterr().err
+    listed = err[err.index("DRY RUN") :]
+    assert "  - qtextra: online/qtsdkrepository/extra.7z" in listed
+    assert "archive.7z" not in listed
+    assert "Total packages: 1\n" in err
+    assert "Already installed, so not listed: 1\n" in err
+
+
+def test_run_installer_starts_no_workers_when_everything_is_installed(monkeypatch, tmp_path, capsys):
+    qt_package = make_one_file_archive(tmp_path)
+    install_one_file_archive(monkeypatch, tmp_path, qt_package)
+
+    def no_workers(*args):
+        assert False, "Nothing is left to install, so no worker is needed"
+
+    monkeypatch.setattr("aqt.installer.multiprocessing.Manager", no_workers)
+    monkeypatch.setattr("aqt.installer.multiprocessing.get_context", no_workers)
+    Cli()._setup_settings()
+    run_installer([qt_package], str(tmp_path / "out"), None, False, tmp_path)
+    assert capsys.readouterr().err.endswith("INFO    : Already installed: archive.7z\n")
 
 
 def test_cli_lists_and_uninstalls(monkeypatch, tmp_path, capsys):

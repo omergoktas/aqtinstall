@@ -119,6 +119,15 @@ def _qt_conf_text(base_dir: Union[str, Path], qt_version: str) -> str:
     return text
 
 
+def _read_text(file: Path) -> Tuple[str, str]:
+    """Reads a text file with its lines ended by a bare newline, as the patterns here expect,
+    and returns with it the line ending the file itself uses, CRLF or LF."""
+    with file.open(encoding="UTF-8", newline="") as f:
+        text = f.read()
+    ending = "\r\n" if text.count("\r\n") * 2 > text.count("\n") else "\n"
+    return text.replace("\r\n", "\n"), ending
+
+
 def _replace_in_non_comment_lines(text: str, replacer: Callable[[str], str]) -> str:
     lines = text.splitlines(keepends=True)
     changed = False
@@ -208,9 +217,9 @@ class Updater:
     def _append_string(self, file: Path, val: str) -> None:
         """Append string to file"""
         st = file.stat()
-        data = file.read_text("UTF-8")
+        data, ending = _read_text(file)
         data += val
-        file.write_text(data, "UTF-8")
+        file.write_text(data, "UTF-8", newline=ending)
         os.chmod(str(file), st.st_mode)
 
     def _patch_textfile(
@@ -218,12 +227,12 @@ class Updater:
     ) -> None:
         st = file.stat()
         file_mode = st.st_mode | (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH if is_executable else 0)
-        data = file.read_text("UTF-8")
+        data, ending = _read_text(file)
         if isinstance(old, re.Pattern):
             data = old.sub(lambda _match: new, data)
         else:
             data = data.replace(old, new)
-        file.write_text(data, "UTF-8")
+        file.write_text(data, "UTF-8", newline=ending)
         os.chmod(str(file), file_mode)
 
     def _patch_textfile_if_changed(
@@ -232,7 +241,7 @@ class Updater:
         if file.is_symlink() or not file.is_file():
             return False
         try:
-            data = file.read_text("UTF-8")
+            data, ending = _read_text(file)
         except UnicodeDecodeError:
             return False
         new_data = transform(data)
@@ -241,7 +250,7 @@ class Updater:
         st = file.stat()
         file_mode = st.st_mode | (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH if is_executable else 0)
         self.logger.info("Patching {}".format(file))
-        file.write_text(new_data, "UTF-8")
+        file.write_text(new_data, "UTF-8", newline=ending)
         os.chmod(str(file), file_mode)
         return True
 
@@ -585,15 +594,17 @@ class Updater:
 
     def set_license(self, base_dir: str, qt_version: str, arch_dir: str) -> None:
         """Update qconfig.pri as OpenSource"""
-        with open(os.path.join(base_dir, qt_version, arch_dir, "mkspecs", "qconfig.pri"), "r+", encoding="UTF-8") as f:
+        qconfig = os.path.join(base_dir, qt_version, arch_dir, "mkspecs", "qconfig.pri")
+        with open(qconfig, "r+", encoding="UTF-8", newline="") as f:
             lines = f.readlines()
             f.seek(0)
             f.truncate()
             for line in lines:
+                ending = line[len(line.rstrip("\r\n")) :]
                 if line.startswith("QT_EDITION ="):
-                    line = "QT_EDITION = OpenSource\n"
+                    line = "QT_EDITION = OpenSource" + ending
                 if line.startswith("QT_LICHECK ="):
-                    line = "QT_LICHECK =\n"
+                    line = "QT_LICHECK =" + ending
                 f.write(line)
 
     def patch_target_qt_conf(

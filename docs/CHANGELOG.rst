@@ -13,6 +13,48 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+Added
+-----
+- ``install-qt``, ``install-src``, ``install-doc``, ``install-example`` and ``list-*`` see the
+  modules Qt 6.12.1 and newer keep in separate repositories beside the main one, such as
+  ``qt6_6121_qtlocation`` and ``qt6_6121_qt3d``, on every host and target; they are read only
+  when a requested module is missing from the main repository, for ``-m all`` and for listings
+- ``install-qt --archives`` warns about names the build has no archive for, and installs the rest
+
+Changed
+-------
+- A download goes to a file of its own beside its final name and replaces that name only once its
+  checksum matches, so installs sharing one ``--archive-dest`` folder cannot spoil each other's
+  archives and a cut-off download leaves nothing behind
+- A failing or stalled part of a multi-connection download is asked again from the same server,
+  with a growing wait, before the server is left, and the last server is never left on one error
+- A file whose checksum does not match marks the servers it came from as failed, so the next
+  attempt takes another mirror
+- A missing checksum file or folder listing (404 or 410) is final: no retries and no fallback
+  mirror
+- Lookups of ``Updates.xml`` and checksums reuse one connection per thread
+- ``uninstall-qt`` deletes the records before the files, so a removal cut off halfway, such as by a
+  file in use on Windows, never leaves records of missing files
+- A dry run leaves out the archives already installed, and a run with nothing to install starts no
+  worker processes
+- Patching keeps each file's own line endings, where Windows turned LF files into CRLF
+- Errors about file permissions name the file, and say when Windows holds it open for another
+  program; a crash asks for a report at this fork's issue tracker
+
+Removed
+-------
+- ``--UNSAFE-ignore-hash``, which only skipped the check of ``Updates.xml``, since the download
+  workers reread ``settings.ini``; the fork refuses an unchecked ``Updates.xml`` since 4.4.0
+- The ``7zcmd`` setting, whose only use was in place of a missing ``py7zr``, now a dependency
+- Unused ``Updates.xml`` parsing and dead fallbacks for Python older than 3.12
+
+Fixed
+-----
+- ``Updates.xml`` is checked against the bytes received, not text re-encoded as UTF-8
+- A full disk is reported as such, not as a download error
+- Installs that share one ``--archive-dest`` folder without ``--keep`` no longer fail when one of
+  them cannot delete an archive the other still unpacks, as on Windows, or finds it deleted already
+
 `v4.5.2`_ (13, Dec. 2026)
 =========================
 

@@ -246,7 +246,7 @@ def test_cli_unexpected_error(monkeypatch, capsys):
     assert err.rstrip().endswith(
         "===========================PLEASE FILE A BUG REPORT===========================\n"
         "You have discovered a bug in aqt.\n"
-        "Please file a bug report at https://github.com/miurahr/aqtinstall/issues\n"
+        "Please file a bug report at https://github.com/omergoktas/aqtinstall/issues\n"
         "Please remember to include a copy of this program's output in your report."
     )
 
@@ -263,7 +263,6 @@ def test_set_7zip_checks_external_tool_when_specified(monkeypatch, capsys, exter
             raise FileNotFoundError()
 
     monkeypatch.setattr("aqt.installer.subprocess.run", mock_subprocess_run)
-    monkeypatch.setattr("aqt.installer.EXT7Z", False)
     if external_tool_exists:
         assert external == cli._set_sevenzip(external)
     else:
@@ -273,30 +272,7 @@ def test_set_7zip_checks_external_tool_when_specified(monkeypatch, capsys, exter
     assert capsys.readouterr()[1] == ""
 
 
-@pytest.mark.parametrize("fallback_exists", (True, False))
-def test_set_7zip_uses_fallback_when_py7zr_missing(monkeypatch, capsys, fallback_exists: bool):
-    cli = Cli()
-    cli._setup_settings()
-    external, fallback = None, Settings.zipcmd
-
-    def mock_subprocess_run(args, **kwargs):
-        assert args[0] == fallback
-        if not fallback_exists:
-            raise FileNotFoundError()
-
-    monkeypatch.setattr("aqt.installer.subprocess.run", mock_subprocess_run)
-    monkeypatch.setattr("aqt.installer.EXT7Z", True)
-    if fallback_exists:
-        assert fallback == cli._set_sevenzip(external)
-    else:
-        with pytest.raises(CliInputError) as err:
-            cli._set_sevenzip(external)
-        assert format(err.value) == format(f"Fallback 7zip command executable does not exist: '{fallback}'")
-    assert f"Falling back to '{fallback}'" in capsys.readouterr()[1]
-
-
-@pytest.mark.parametrize("fallback_exists", (True, False))
-def test_set_7zip_chooses_p7zr_when_ext_missing(monkeypatch, capsys, fallback_exists: bool):
+def test_set_7zip_chooses_p7zr_when_ext_missing(monkeypatch, capsys):
     cli = Cli()
     cli._setup_settings()
     external = None
@@ -305,7 +281,6 @@ def test_set_7zip_chooses_p7zr_when_ext_missing(monkeypatch, capsys, fallback_ex
         assert False, "Should not try to run anything"
 
     monkeypatch.setattr("aqt.installer.subprocess.run", mock_subprocess_run)
-    monkeypatch.setattr("aqt.installer.EXT7Z", False)
     assert cli._set_sevenzip(external) is None
     assert capsys.readouterr()[1] == ""
 
@@ -662,3 +637,10 @@ def test_cli_allow_missing_hash_lasts_one_command():
     args = cli.parser.parse_args(["install-qt", "linux", "desktop", "6.12.0"])
     cli._setup_settings(args)
     assert not Settings.allow_missing_hash
+
+
+def test_cli_has_no_ignore_hash_option(capsys):
+    cli = Cli()
+    with pytest.raises(SystemExit):
+        cli.parser.parse_args(["install-qt", "linux", "desktop", "6.12.0", "--UNSAFE-ignore-hash"])
+    assert "--UNSAFE-ignore-hash" in capsys.readouterr()[1]

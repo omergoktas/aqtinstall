@@ -448,3 +448,30 @@ def test_updater_resolves_relative_base_path_to_absolute(monkeypatch, tmp_path):
 
     expected = (Path(os.path.abspath("qt")) / "6.12.1" / "gcc_64").as_posix().replace("\\", "/")
     assert pc.read_text("UTF-8") == f"prefix={expected}\n"
+
+
+@pytest.mark.parametrize("ending", ("\n", "\r\n"))
+def test_patching_keeps_each_files_line_endings(tmp_path, ending):
+    prefix = tmp_path / "6.12.1" / "android_arm64_v8a"
+    (prefix / "lib").mkdir(parents=True)
+    (prefix / "bin").mkdir()
+    (prefix / "mkspecs").mkdir()
+    prl = prefix / "lib" / "libQt6Core.prl"
+    prl.write_bytes(f"QMAKE_PRL_BUILD_DIR = x{ending}QMAKE_PRL_LIBS = /home/qt/work/install/lib/libz.a{ending}".encode())
+    target_qt_conf = prefix / "bin" / "target_qt.conf"
+    target_qt_conf.write_bytes(f"[Paths]{ending}Prefix=../{ending}HostSpec=macx-clang{ending}".encode())
+    qconfig = prefix / "mkspecs" / "qconfig.pri"
+    qconfig.write_bytes(f"QT_EDITION = Enterprise{ending}QT_LICHECK = licheck{ending}".encode())
+
+    updater = Updater(prefix, logging.getLogger(__name__))
+    updater.patch_prl()
+    updater.patch_target_qt_conf(str(tmp_path), "6.12.1", "android_arm64_v8a", "linux", "gcc_64")
+    updater.set_license(str(tmp_path), "6.12.1", "android_arm64_v8a")
+
+    assert prl.read_bytes() == (
+        f"QMAKE_PRL_BUILD_DIR = x{ending}QMAKE_PRL_LIBS = $$[QT_INSTALL_LIBS]/libz.a{ending}".encode()
+    )
+    patched = target_qt_conf.read_bytes()
+    assert f"HostSpec=linux-g++{ending}".encode() in patched
+    assert patched.count(b"\n") == patched.count(ending.encode())
+    assert qconfig.read_bytes() == f"QT_EDITION = OpenSource{ending}QT_LICHECK ={ending}".encode()

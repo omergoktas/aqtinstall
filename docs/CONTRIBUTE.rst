@@ -13,7 +13,7 @@ Resources
 - Status: Beta
 - Activity: moderate
 
-.. _`Tracker`: https://github.com/miurahr/aqtinstall/issues
+.. _`Tracker`: https://github.com/omergoktas/aqtinstall/issues
 
 Bug triage
 ==========

@@ -181,3 +181,28 @@ def test_ios_default_architecture(version):
         with pytest.raises(CliInputError, match="ios_device, ios_simulator_arm64, or ios_simulator_x86_64"):
             Cli._set_arch(None, "mac", "ios", version)
     assert Cli._set_arch("ios_simulator_arm64", "mac", "ios", version) == "ios_simulator_arm64"
+
+
+@pytest.mark.parametrize("arch", ["ios_device", "ios_simulator_arm64", "ios_simulator_x86_64"])
+def test_ios_install_module_in_split_repository(monkeypatch, arch):
+    suffix = arch.removeprefix("ios_")
+    root = "online/qtsdkrepository/mac_x64/ios/qt6_6121"
+    builds = ("device", "simulator_arm64", "simulator_x86_64")
+    listing = "".join(f'<a href="qt6_6121_{b}{m}/">x</a>' for b in builds for m in ("", "_qt3d", "_qtlocation"))
+    xmls = {
+        f"{root}/qt6_6121_{suffix}/Updates.xml": f"""<Updates><PackageUpdate>
+        <Name>qt.qt6.6121.qtforios.{suffix}</Name><Version>6.12.1-0</Version>
+        <DownloadableArchives>qtbase.7z</DownloadableArchives></PackageUpdate></Updates>""",
+        f"{root}/qt6_6121_{suffix}_qtlocation/Updates.xml": f"""<Updates><PackageUpdate>
+        <Name>qt.qt6.6121.addons.qtlocation.{arch}</Name><Version>6.12.1-0</Version>
+        <DownloadableArchives>qtlocation.7z</DownloadableArchives></PackageUpdate></Updates>""",
+    }
+    Settings.load_settings()
+    monkeypatch.setattr(QtRepoProperty, "known_extensions", lambda v: {})
+    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, url, *args: {root + "/": listing}[url])
+    monkeypatch.setattr(QtArchives, "_download_update_xml", lambda self, url, *args, **kwargs: xmls[url])
+    archives = QtArchives("mac", "ios", "6.12.1", arch, Settings.baseurl, modules=["qtlocation"]).get_packages()
+    assert {(p.module, p.archive_path) for p in archives} == {
+        ("", f"{root}/qt6_6121_{suffix}/qt.qt6.6121.qtforios.{suffix}/6.12.1-0qtbase.7z"),
+        ("qtlocation", f"{root}/qt6_6121_{suffix}_qtlocation/qt.qt6.6121.addons.qtlocation.{arch}/6.12.1-0qtlocation.7z"),
+    }

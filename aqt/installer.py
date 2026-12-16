@@ -47,6 +47,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, MutableMapping, Optional, Set, Tuple, cast
 
+import py7zr
+
 import aqt
 from aqt.archives import QtArchives, QtCreatorArchives, QtPackage, SrcDocExamplesArchives, ToolArchives
 from aqt.commercial import CommercialInstaller
@@ -60,6 +62,7 @@ from aqt.exceptions import (
     CliKeyboardInterrupt,
     DiskAccessNotPermitted,
     EmptyMetadata,
+    FileInUseError,
     OutOfDiskSpace,
     OutOfMemory,
 )
@@ -95,13 +98,6 @@ from aqt.metadata import (
     suggested_follow_up,
 )
 from aqt.updater import Updater, dir_for_version
-
-try:
-    import py7zr
-
-    EXT7Z = False
-except ImportError:
-    EXT7Z = True
 
 # 7z signature header ("7z\xbc\xaf\x27\x1c")
 SEVENZIP_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
@@ -261,22 +257,15 @@ class Cli:
                 f"Arguments: `{sys.argv}` Host: `{platform.uname()}`\n"
                 "===========================PLEASE FILE A BUG REPORT===========================\n"
                 "You have discovered a bug in aqt.\n"
-                "Please file a bug report at https://github.com/miurahr/aqtinstall/issues\n"
+                "Please file a bug report at https://github.com/omergoktas/aqtinstall/issues\n"
                 "Please remember to include a copy of this program's output in your report."
             )
             return Cli.UNHANDLED_EXCEPTION_CODE
 
     def _set_sevenzip(self, external: Optional[str]) -> Optional[str]:
         sevenzip = external
-        fallback = Settings.zipcmd
         if sevenzip is None:
-            if EXT7Z:
-                self.logger.warning(f"The py7zr module failed to load. Falling back to '{fallback}' for .7z extraction.")
-                self.logger.warning("You can use the  '--external | -E' flags to select your own extraction tool.")
-                sevenzip = fallback
-            else:
-                # Just use py7zr
-                return None
+            return None
         try:
             subprocess.run(
                 [sevenzip, "--help"],
@@ -285,8 +274,7 @@ class Cli:
             )
             return sevenzip
         except FileNotFoundError as e:
-            qualifier = "Specified" if sevenzip == external else "Fallback"
-            raise CliInputError(f"{qualifier} 7zip command executable does not exist: '{sevenzip}'") from e
+            raise CliInputError(f"Specified 7zip command executable does not exist: '{sevenzip}'") from e
 
     @staticmethod
     def _set_arch(arch: Optional[str], os_name: str, target: str, qt_version_or_spec: str) -> str:
@@ -1058,8 +1046,6 @@ class Cli:
         Cli._validate_version_str(args.qt_version)
         host, given_arch = Cli._host_and_arch(args.host, args.target, args.qt_version, args.arch)
         arch = self._set_arch(given_arch, host, args.target, args.qt_version)
-        if not arch:
-            raise CliInputError("Please supply a target architecture.", should_show_help=True)
         qt_folder = Cli._qt_folder(Cli._get_effective_os_name(host), arch, Version(args.qt_version))
         uninstall_qt(args.outputdir or os.getcwd(), qt_folder, args.modules)
 
@@ -1686,11 +1672,6 @@ class Cli:
             help="Print what would be downloaded and installed without actually doing it",
         )
         subparser.add_argument(
-            "--UNSAFE-ignore-hash",
-            action="store_true",
-            help="UNSAFE: Skip hash verification of downloaded files. Use at your own risk.",
-        )
-        subparser.add_argument(
             "--UNSAFE-allow-missing-hash",
             action="store_true",
             help="UNSAFE: Use an Updates.xml whose checksum cannot be downloaded without checking it, "
@@ -1751,22 +1732,6 @@ class Cli:
                 self.logger.debug("Load configuration from {}".format(config))
             else:
                 Settings.load_settings()
-
-        # Set ignore_hash to True if --UNSAFE-ignore-hash flag was passed
-        if args is not None and hasattr(args, "UNSAFE_ignore_hash") and args.UNSAFE_ignore_hash:
-            self.logger.warning(
-                "************************************************************************************************"
-            )
-            self.logger.warning(
-                "Hash verification is disabled. This is UNSAFE and may allow malicious files to be downloaded."
-            )
-            self.logger.warning(
-                "If your install mirror hosts malicious files, you won't be able to know. Use at your own risk."
-            )
-            self.logger.warning(
-                "************************************************************************************************"
-            )
-            Settings.set_ignore_hash_for_session(True)
 
         # Set on every run, so that one command's flag never carries over to the next in the same process
         allow_missing_hash = bool(getattr(args, "UNSAFE_allow_missing_hash", False))
@@ -1910,11 +1875,19 @@ def run_installer(
     archive_dest: Path,
     dry_run: bool = False,
 ):
+    logger = getLogger("aqt.installer")
+    left: List[QtPackage] = []
+    for arc in archives:
+        if _is_installed(_installed_record(base_dir, arc), posixpath.join(base_dir, arc.archive_install_path)):
+            if not dry_run:
+                logger.info("Already installed: {}".format(arc.archive))
+        else:
+            left.append(arc)
+    installed_already = len(archives) - len(left)
 
     if dry_run:
-        logger = getLogger("aqt.installer")
         logger.info("DRY RUN: Would download and install the following:")
-        for arc in archives:
+        for arc in left:
             line_parts = [f"  - {arc.name}: {arc.archive_path}"]
 
             if hasattr(arc, "package_desc") and arc.package_desc:
@@ -1927,7 +1900,12 @@ def run_installer(
 
             logger.info("".join(line_parts))
 
-        logger.info(f"Total packages: {len(archives)}")
+        logger.info(f"Total packages: {len(left)}")
+        if installed_already:
+            logger.info(f"Already installed, so not listed: {installed_already}")
+        return
+
+    if not left:
         return
 
     manager = multiprocessing.Manager()
@@ -1943,7 +1921,7 @@ def run_installer(
     listener.start()
     #
     tasks = []
-    for arc in archives:
+    for arc in left:
         tasks.append((arc, base_dir, sevenzip, queue, archive_dest, Settings.configfile, keep, servers_known, budget))
     ctx = multiprocessing.get_context("spawn")
     if is_64bit():
@@ -1963,11 +1941,10 @@ def run_installer(
         pool.join()
     except PermissionError as e:  # subclass of OSError
         close_worker_pool_on_exception(e)
-        raise DiskAccessNotPermitted(
+        raise DiskAccessNotPermitted.naming_the_file(
             f"Failed to write to base directory at {base_dir}",
-            suggested_action=[
-                "Check that the destination is writable and does not already contain files owned by another user."
-            ],
+            e,
+            ["Check that the destination is writable and does not already contain files owned by another user."],
         ) from e
     except OSError as e:
         close_worker_pool_on_exception(e)
@@ -2020,8 +1997,8 @@ def init_worker_sh() -> None:
 def _is_7zfile(archive: Path) -> bool:
     """Return True if *archive* starts with the 7z signature header.
 
-    py7zr is optional (an external ``7z`` binary may be used instead), so we
-    cannot rely on ``py7zr.is_7zfile``. Checking the signature explicitly also
+    An external ``7z`` binary may be used instead of py7zr, so we
+    do not rely on ``py7zr.is_7zfile``. Checking the signature explicitly also
     lets us test for 7z before ``zipfile.is_zipfile``, which can report false
     positives for some Qt ``.7z`` packages on CPython before 3.14
     (python/cpython#72680, see #1042).
@@ -2173,10 +2150,8 @@ def _remove_folder(path: str) -> None:
 
     if os.name != "nt":
         shutil.rmtree(path)
-    elif sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=remove_read_only)
     else:
-        shutil.rmtree(path, onerror=remove_read_only)
+        shutil.rmtree(path, onexc=remove_read_only)
 
 
 def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] = None) -> None:
@@ -2202,11 +2177,20 @@ def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] =
         record.unlink(missing_ok=True)
         _files_list_of(record).unlink(missing_ok=True)
 
+    # The records go before the files, so that a removal that fails halfway, as on a file that
+    # another program holds open on Windows, leaves what is left counted as not installed
     if modules is None:
-        if os.path.isdir(qt_path):
-            _remove_folder(qt_path)
         for record, _facts in records:
             forget(record)
+        try:
+            if os.path.isdir(qt_path):
+                _remove_folder(qt_path)
+        except PermissionError as e:
+            raise DiskAccessNotPermitted.naming_the_file(
+                f"Failed to remove Qt from {qt_path}",
+                e,
+                [f"Remove '{qt_path}' yourself, or install that Qt again with install-qt and then remove it."],
+            ) from e
         try:
             os.rmdir(os.path.dirname(qt_path))
         except OSError:
@@ -2245,21 +2229,30 @@ def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] =
             parents_in_qt[parent] = (os.path.realpath(parent) + os.sep).startswith(real_qt)
         return parents_in_qt[parent]
 
+    leaving_paths: Dict[str, List[str]] = {}
     for module in dict.fromkeys(modules):
         leaving = [(record, facts) for record, facts in records if facts.get("module") == module]
         if not leaving:
             logger.warning(f"{module} is not recorded as installed in {qt_path}; nothing to remove")
             continue
-        removed = 0
-        folders: Set[str] = set()
+        paths: List[str] = []
         for record, facts in leaving:
             try:
-                paths = brought_by(record, facts)
+                paths.extend(brought_by(record, facts))
             except OSError as e:
                 raise CliInputError(
                     f"The record of {module} has no list of its files ('{_files_list_of(record)}'). "
                     "Install the module again, and then remove it."
                 ) from e
+        leaving_paths[module] = paths
+    # One module at a time, so that a module after one whose removal fails keeps its records and files
+    for module, paths in leaving_paths.items():
+        for record, facts in records:
+            if facts.get("module") == module:
+                forget(record)
+        removed = 0
+        folders: Set[str] = set()
+        try:
             for path in paths:
                 if not path.startswith(inside) or path in staying or not lies_in_qt(path):
                     continue
@@ -2272,6 +2265,12 @@ def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] =
                 while folder.startswith(inside) and folder not in folders:
                     folders.add(folder)
                     folder = os.path.dirname(folder)
+        except PermissionError as e:
+            raise DiskAccessNotPermitted.naming_the_file(
+                f"Failed to remove {module} from {qt_path}",
+                e,
+                [f"Install {module} again with install-qt, and then remove it again."],
+            ) from e
         # The longest path first, so a folder goes before the folder that holds it
         for folder in sorted(folders, key=len, reverse=True):
             if folder in staying:
@@ -2280,12 +2279,24 @@ def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] =
                 os.rmdir(folder)
             except OSError:
                 pass  # It still holds something that is not the module's, or it is gone
-        for record, _facts in leaving:
-            forget(record)
         logger.info(f"Removed {module} from {qt_path}: {removed} files")
 
 
-def installer(
+def installer(*args, **kwargs) -> None:
+    """
+    Runs `_install_archive` in a worker of multiprocessing.Pool(). An OSError crosses to the main
+    process without Windows' own error code, so a file that another program holds open is told
+    apart here, where the code is still known.
+    """
+    try:
+        _install_archive(*args, **kwargs)
+    except PermissionError as e:
+        if getattr(e, "winerror", None) == 32:
+            raise FileInUseError(e.errno, e.strerror, e.filename) from e
+        raise
+
+
+def _install_archive(
     qt_package: QtPackage,
     base_dir: str,
     command: Optional[str],
@@ -2298,7 +2309,6 @@ def installer(
 ) -> None:
     """
     Installer function to download archive files and extract it.
-    It is called through multiprocessing.Pool()
 
     An archive that an earlier run installed in full is passed over, so a run that was cut off
     goes on where it stopped, and a run that asks for more than is there fetches only the rest.
@@ -2358,12 +2368,7 @@ def installer(
     if tarfile.is_tarfile(archive):
         with tarfile.open(archive) as tar_archive:
             names = tar_archive.getnames()
-            if hasattr(tarfile, "data_filter"):
-                tar_archive.extractall(filter="tar", path=base_dir)
-            else:
-                # remove this when the minimum Python version is 3.12
-                logger.warning("Extracting may be unsafe; consider updating Python to 3.11.4 or greater")
-                tar_archive.extractall(path=base_dir)
+            tar_archive.extractall(filter="tar", path=base_dir)
     elif is_7z and command is None:
         with py7zr.SevenZipFile(archive, "r") as szf:
             names = szf.getnames()
@@ -2387,7 +2392,11 @@ def installer(
         )
     _record_as_installed(record, qt_package, base_dir, names)
     if not keep:
-        os.unlink(archive)
+        try:
+            os.unlink(archive)
+        except (FileNotFoundError, PermissionError) as e:
+            # Another run that shares the archive folder deleted it first, or still unpacks it
+            logger.warning(f"Left {archive} in place, which another install may still use: {e.strerror}")
     logger.info("Finished installation of {} in {:.8f}".format(archive.name, time.perf_counter() - start_time))
     gc.collect()
     qh.flush()

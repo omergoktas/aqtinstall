@@ -18,7 +18,6 @@ A file is like as follows:
     [aqt]
     concurrency: 4
     baseurl: https://download.qt.io
-    7zcmd: 7z
     print_stacktrace_on_error: False
     always_keep_archives: False
     archive_download_location: .
@@ -69,12 +68,6 @@ baseurl:
     ``baseurl`` is a URL of Qt download site.
     When you have your own Qt download site repository, you can set it here.
     It is as same as ``--base`` option.
-
-7zcmd:
-    It is a command name of 7-zip. When ``aqtinstall`` is installed **without**
-    recommended library ``py7zr``, it is used to extract archive instead of
-    ``py7zr`` library.
-    When ``--external`` option specified, a value is override with option's one.
 
 print_stacktrace_on_error:
     ``print_stacktrace_on_error`` is either ``True`` or ``False``.

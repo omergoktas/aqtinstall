@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ from aqt.exceptions import (
     ArchiveListError,
     CliInputError,
     EmptyMetadata,
+    FileNotOnServer,
 )
 from aqt.helper import Settings
 from aqt.installer import Cli
@@ -772,32 +774,6 @@ def test_invalid_spec(capsys, cmd: str, spec: str):
     assert err.strip().startswith(expect_prefix)
 
 
-@pytest.mark.parametrize(
-    "simple_spec, expected_name",
-    (
-        (SimpleSpec("*"), "mytool.999"),
-        (SimpleSpec(">3.5"), "mytool.999"),
-        (SimpleSpec("3.5.5"), "mytool.355"),
-        (SimpleSpec("<3.5"), "mytool.300"),
-        (SimpleSpec("<=3.5"), "mytool.355"),
-        (SimpleSpec("<=3.5.0"), "mytool.350"),
-        (SimpleSpec(">10"), None),
-    ),
-)
-def test_list_choose_tool_by_version(simple_spec, expected_name):
-    tools_data = {
-        "mytool.999": {"Version": "9.9.9", "Name": "mytool.999"},
-        "mytool.355": {"Version": "3.5.5", "Name": "mytool.355"},
-        "mytool.350": {"Version": "3.5.0", "Name": "mytool.350"},
-        "mytool.300": {"Version": "3.0.0", "Name": "mytool.300"},
-    }
-    item = MetadataFactory.choose_highest_version_in_spec(tools_data, simple_spec)
-    if item is not None:
-        assert item["Name"] == expected_name
-    else:
-        assert expected_name is None
-
-
 mac_qt = ArchiveId("qt", "mac", "desktop")
 wrong_tool_name_msg = "Please use 'aqt list-tool mac desktop' to check what tools are available."
 wrong_qt_version_msg = "Please use 'aqt list-qt mac desktop' to show versions of Qt available."
@@ -923,45 +899,6 @@ def test_list_to_version(monkeypatch, archive_id, spec, version_str, arch: Optio
         assert str(expect) == str(error.value)
     else:
         assert MetadataFactory(archive_id, spec=spec)._to_version(version_str, arch) == expect
-
-
-def test_list_fetch_tool_by_simple_spec(monkeypatch):
-    update_xml = (Path(__file__).parent / "data" / "windows-desktop-tools_vcredist-update.xml").read_text("utf-8")
-    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, _: update_xml)
-
-    expect_json = (Path(__file__).parent / "data" / "windows-desktop-tools_vcredist-expect.json").read_text("utf-8")
-    expected = json.loads(expect_json)["modules_data"]
-
-    def check(actual, expect):
-        for key in (
-            "Description",
-            "DisplayName",
-            "DownloadableArchives",
-            "ReleaseDate",
-            "SHA1",
-            "Version",
-            "Virtual",
-        ):
-            assert actual[key] == expect[key]
-
-    meta = MetadataFactory(ArchiveId("tools", "windows", "desktop"))
-    check(
-        meta.fetch_tool_by_simple_spec(tool_name="tools_vcredist", simple_spec=SimpleSpec("2011")),
-        expected["qt.tools.vcredist"],
-    )
-    check(
-        meta.fetch_tool_by_simple_spec(tool_name="tools_vcredist", simple_spec=SimpleSpec("2014")),
-        expected["qt.tools.vcredist_msvc2013_x86"],
-    )
-    nonexistent = meta.fetch_tool_by_simple_spec(tool_name="tools_vcredist", simple_spec=SimpleSpec("1970"))
-    assert nonexistent is None
-
-    # Simulate a broken Updates.xml file, with invalid versions
-    highest_module_info = MetadataFactory.choose_highest_version_in_spec(
-        all_tools_data={"some_module": {"Version": "not_a_version"}},
-        simple_spec=SimpleSpec("*"),
-    )
-    assert highest_module_info is None
 
 
 @pytest.mark.parametrize(
@@ -1280,8 +1217,19 @@ def test_fetch_http_failover(monkeypatch):
     assert len(urls_requested) == 2
 
 
-@pytest.mark.parametrize("exception_on_error", (ArchiveDownloadError, ArchiveConnectionError))
-def test_fetch_http_download_error(monkeypatch, exception_on_error):
+@pytest.mark.parametrize(
+    "exception_on_error, rest_of_url, expect_fallback",
+    (
+        (ArchiveDownloadError, "some_url", True),
+        (ArchiveConnectionError, "some_url", True),
+        # A folder that the server says it does not have is missing from every mirror too
+        (FileNotOnServer, "some_folder/", False),
+        # Any other answer, such as a 503, may be the server's own trouble
+        (ArchiveDownloadError, "some_folder/", True),
+        (ArchiveConnectionError, "some_folder/", True),
+    ),
+)
+def test_fetch_http_download_error(monkeypatch, exception_on_error, rest_of_url, expect_fallback):
     urls_requested = set()
 
     def _mock(url, **kwargs):
@@ -1291,11 +1239,10 @@ def test_fetch_http_download_error(monkeypatch, exception_on_error):
     monkeypatch.setattr("aqt.metadata.get_hash", lambda *args, **kwargs: hashlib.sha256(b"some_html_content").hexdigest())
     monkeypatch.setattr("aqt.metadata.getUrl", _mock)
     with pytest.raises(exception_on_error) as e:
-        MetadataFactory(mac_qt).fetch_http("some_url")
+        MetadataFactory(mac_qt).fetch_http(rest_of_url, is_check_hash=not rest_of_url.endswith("/"))
     assert e.type == exception_on_error
 
-    # Require that a fallback url was tried
-    assert len(urls_requested) == 2
+    assert len(urls_requested) == (2 if expect_fallback else 1)
 
 
 @pytest.mark.parametrize(
@@ -1398,7 +1345,7 @@ def test_list_versioned_extensions(monkeypatch, long_listing, qt_version, missin
         }
 
     monkeypatch.setattr(factory, "fetch_http", fetch_http)
-    monkeypatch.setattr(factory, "_fetch_extension_metadata", fetch_metadata)
+    monkeypatch.setattr(factory, "_fetch_repo_metadata", fetch_metadata)
     expected = {"qtdummyext"}
     if not is_versioned and missing != "unversioned":
         expected.add("qtwebengine")
@@ -1479,3 +1426,118 @@ def test_list_qt_android_versions_from_desktop_host_include_all_os(monkeypatch, 
     spec = SimpleSpec(">=6.8")
     found = MetadataFactory(ArchiveId("qt", host, "android"), spec=spec).fetch_versions("arm64_v8a")
     assert [str(v) for v in found.flattened()] == ["6.8.0", "6.12.1"]
+
+
+def _package(name: str, archives: str) -> str:
+    return (
+        f"<PackageUpdate><Name>{name}</Name><DisplayName>{name}</DisplayName><Version>6.12.1-0</Version>"
+        f"<ReleaseDate>2026-11-18</ReleaseDate><DownloadableArchives>{archives}</DownloadableArchives>"
+        '<UpdateFile CompressedSize="1000000" UncompressedSize="2000000"/></PackageUpdate>'
+    )
+
+
+def _updates(*packages: str) -> str:
+    return "<Updates>" + "".join(packages) + "</Updates>"
+
+
+def _listing(*folders: str) -> str:
+    return "".join(f'<a href="{folder}/">{folder}/</a>' for folder in folders)
+
+
+@pytest.fixture
+def split_desktop_repository(monkeypatch):
+    """Qt's server as it keeps Qt 6.12.1 for Linux, with qtlocation and qt3d in repositories of their
+    own, and Qt 6.12.0, which keeps them all in one."""
+    arch = "linux_gcc_64"
+    pages: Dict[str, str] = {}
+    for digits, split in (("6120", False), ("6121", True)):
+        root = f"online/qtsdkrepository/linux_x64/desktop/qt6_{digits}"
+        main = [
+            _package(f"qt.qt6.{digits}.{arch}", "qtbase-1.7z, icu-1.7z"),
+            _package(f"qt.qt6.{digits}.addons.qtpositioning.{arch}", "qtpositioning-1.7z"),
+        ]
+        modules = {
+            module: [
+                _package(f"qt.qt6.{digits}.addons.{module}.{arch}", f"{module}-1.7z"),
+                _package(f"qt.qt6.{digits}.addons.{module}.debug_information.{arch}", f"{module}-debug-1.7z"),
+            ]
+            for module in ("qt3d", "qtlocation")
+        }
+        if split:
+            pages[f"{root}/"] = _listing(f"qt6_{digits}", f"qt6_{digits}_qt3d", f"qt6_{digits}_qtlocation")
+            for module, packages in modules.items():
+                pages[f"{root}/qt6_{digits}_{module}/Updates.xml"] = _updates(*packages)
+        else:
+            main += [package for packages in modules.values() for package in packages]
+        pages[f"{root}/qt6_{digits}/Updates.xml"] = _updates(*main)
+    requested: List[str] = []
+
+    def fetch_http(self, url, is_check_hash=True):
+        requested.append(url)
+        if url not in pages:
+            raise ArchiveDownloadError(f"No such file: {url}")
+        return pages[url]
+
+    monkeypatch.setattr(MetadataFactory, "fetch_http", fetch_http)
+    monkeypatch.setattr(MetadataFactory, "_fetch_listing_extensions", lambda self, version, arch: {})
+    return MetadataFactory(ArchiveId("qt", "linux", "desktop")), arch, pages, requested
+
+
+@pytest.mark.parametrize("version", ["6.12.0", "6.12.1"])
+def test_list_modules_in_split_repositories(split_desktop_repository, version):
+    factory, arch, _, requested = split_desktop_repository
+    version = Version(version)
+    modules = ["qt3d", "qt3d.debug_information", "qtlocation", "qtlocation.debug_information", "qtpositioning"]
+    assert factory.fetch_modules(version, arch) == modules
+    assert set(factory.fetch_long_modules(version, arch).table_data) == {"qt3d", "qtlocation", "qtpositioning"}
+    assert factory.fetch_archives(version, arch, ["all"]) == ["qt3d", "qtlocation", "qtpositioning"]
+    assert factory.fetch_archives(version, arch, ["qtlocation", "qt3d"]) == ["qt3d", "qtlocation"]
+    # Only Qt 6.12.1 and later have repositories beside the main one to list
+    assert any(url.endswith("/qt6_6121/") for url in requested) == (version == Version("6.12.1"))
+    assert not any(url.endswith("/qt6_6120/") for url in requested)
+
+
+def test_list_archives_reads_split_repositories_only_when_needed(split_desktop_repository):
+    factory, arch, _, requested = split_desktop_repository
+    version = Version("6.12.1")
+    assert factory.fetch_archives(version, arch, []) == ["icu", "qtbase"]
+    assert factory.fetch_archives(version, arch, ["qtpositioning"]) == ["qtpositioning"]
+    assert not any("qtlocation" in url or "qt3d" in url or url.endswith("/") for url in requested)
+    with pytest.raises(CliInputError, match="nosuch"):
+        factory.fetch_archives(version, arch, ["qtpositioning", "nosuch"])
+    assert requested[-1].endswith("_qtlocation/Updates.xml")
+
+
+def test_list_modules_when_split_repositories_cannot_be_listed(monkeypatch, split_desktop_repository):
+    factory, arch, pages, _ = split_desktop_repository
+    pages.pop("online/qtsdkrepository/linux_x64/desktop/qt6_6121/")
+    warnings: List[str] = []
+    monkeypatch.setattr(logging.getLogger("aqt.metadata"), "warning", lambda message, *args: warnings.append(message))
+    assert factory.fetch_modules(Version("6.12.1"), arch) == ["qtpositioning"]
+    assert len(warnings) == 1 and "cannot be listed" in warnings[0]
+
+
+def test_list_src_doc_examples_in_split_repositories(monkeypatch):
+    version = Version("6.12.1")
+    repo = f"qt6_6121_{QtRepoProperty.sde_ext(version)}"
+    root = "online/qtsdkrepository/all_os/qt"
+    pages = {
+        f"{root}/": _listing("qt6_6120_unix_line_endings_src", repo, f"{repo}_qtlocation"),
+        f"{root}/{repo}/Updates.xml": _updates(
+            _package("qt.qt6.6121.src", "qtbase-everywhere-src-6.12.1.tar.xz"),
+            _package("qt.qt6.6121.doc", "qtcore-documentation.tar.xz"),
+            _package("qt.qt6.6121.doc.qtcharts", "qtcharts-documentation.tar.xz"),
+        ),
+        f"{root}/{repo}_qtlocation/Updates.xml": _updates(
+            _package("qt.qt6.6121.src.qtlocation", "qtlocation-everywhere-src-6.12.1.tar.xz"),
+            _package("qt.qt6.6121.doc.qtlocation", "qtlocation-documentation.tar.xz"),
+            _package("qt.qt6.6121.examples.qtlocation", "qtlocation-examples-6.12.1.7z"),
+        ),
+    }
+    monkeypatch.setattr(MetadataFactory, "fetch_http", lambda self, url, *args: pages[url])
+    factory = MetadataFactory(ArchiveId("qt", "all_os", "qt"))
+    # Qt's sources are all of Qt's, those of the modules split off included
+    assert factory.fetch_archives_sde("src", version) == ["qtbase", "qtlocation"]
+    assert factory.fetch_archives_sde("doc", version) == ["qtcore"]
+    assert sorted(factory.fetch_modules_sde("doc", version)) == ["qtcharts", "qtlocation"]
+    assert factory.fetch_modules_sde("examples", version) == ["qtlocation"]

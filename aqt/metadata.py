@@ -26,7 +26,6 @@
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 import itertools
-import operator
 import os
 import posixpath
 import re
@@ -46,12 +45,14 @@ from semantic_version import Version as SemanticVersion
 from texttable import Texttable
 
 from aqt.exceptions import (
+    ArchiveChecksumError,
     ArchiveConnectionError,
     ArchiveDownloadError,
     ArchiveListError,
     ChecksumDownloadFailure,
     CliInputError,
     EmptyMetadata,
+    FileNotOnServer,
 )
 from aqt.helper import Settings, effective_package_name, get_hash, getUrl, xml_to_modules
 
@@ -716,6 +717,27 @@ class QtRepoProperty:
         return {}
 
     @staticmethod
+    def has_split_module_repos(version: Version) -> bool:
+        """Tells whether Qt's server may keep some modules of `version` in repositories of their own
+        beside the main one, as it keeps qt6_6121_qtlocation beside qt6_6121 since Qt 6.12.1."""
+        return version >= Version("6.12.1")
+
+    @staticmethod
+    def split_module_repos(folders: Iterable[str], main_repo: str) -> Dict[str, str]:
+        """
+        Picks from `folders`, the folders beside the repository `main_repo`, those that hold a module
+        split off it, by module name: {"qt3d": "qt6_6121_x86_qt3d"} for qt6_6121_x86. A module's name
+        starts with "qt" and has no underscore, so qt6_6121_x86_64 is no module of qt6_6121_x86.
+        """
+        prefix = main_repo + "_"
+        repos: Dict[str, str] = {}
+        for folder in folders:
+            module = folder[len(prefix) :] if folder.startswith(prefix) else ""
+            if re.fullmatch(r"qt[0-9a-z]+", module):
+                repos[module] = folder
+        return dict(sorted(repos.items()))
+
+    @staticmethod
     def sde_ext(version: Version) -> str:
         if version >= Version("6.8.0"):
             if os.linesep == "\r\n":
@@ -880,10 +902,6 @@ class MetadataFactory:
     def fetch_latest_version(self, ext: str) -> Optional[Version]:
         return self.fetch_versions(ext).latest()
 
-    def fetch_extensions(self) -> List[str]:
-        html_doc = self.fetch_http(self.archive_id.to_extension_url(), False)
-        return list(self.iterate_folders(html_doc, self.base_url))
-
     def fetch_tools(self) -> List[str]:
         html_doc = self.fetch_http(self.archive_id.to_url(), False)
         return list(self.iterate_folders(html_doc, self.base_url, filter_category="tools"))
@@ -892,36 +910,8 @@ class MetadataFactory:
         tool_data = self._fetch_module_metadata(tool_name)
         return list(tool_data.keys())
 
-    def fetch_tool_by_simple_spec(self, tool_name: str, simple_spec: SimpleSpec) -> Optional[Dict[str, str]]:
-        # Get data for all the tool modules
-        all_tools_data = self._fetch_module_metadata(tool_name)
-        return self.choose_highest_version_in_spec(all_tools_data, simple_spec)
-
     def fetch_tool_long_listing(self, tool_name: str) -> ToolData:
         return ToolData(self._fetch_module_metadata(tool_name))
-
-    @staticmethod
-    def choose_highest_version_in_spec(
-        all_tools_data: Dict[str, Dict[str, str]], simple_spec: SimpleSpec
-    ) -> Optional[Dict[str, str]]:
-        # Get versions of all modules. Fail if version cannot be determined.
-        try:
-            tools_versions = [
-                (name, tool_data, Version.permissive(tool_data["Version"])) for name, tool_data in all_tools_data.items()
-            ]
-        except ValueError:
-            return None
-
-        # Remove items that don't conform to simple_spec
-        tools_versions = [tool_item for tool_item in tools_versions if tool_item[2] in simple_spec]
-
-        try:
-            # Return the conforming item with the highest version.
-            # If there are multiple items with the same version, the result will not be predictable.
-            return max(tools_versions, key=operator.itemgetter(2))[1]
-        except ValueError:
-            # There were no tools that fit the simple_spec
-            return None
 
     def _to_version(self, qt_ver: str, arch: Optional[str]) -> Version:
         """
@@ -952,6 +942,7 @@ class MetadataFactory:
         timeout = (Settings.connection_timeout, Settings.response_timeout)
         expected_hash = get_hash(rest_of_url, Settings.hash_algorithm, timeout) if is_check_hash else None
         base_urls = self.base_url, random.choice(Settings.fallbacks)
+        is_folder_listing = rest_of_url.endswith("/")
 
         err: BaseException = AssertionError("unraisable")
 
@@ -961,12 +952,26 @@ class MetadataFactory:
                 return getUrl(url=url, timeout=timeout, expected_hash=expected_hash)
 
             except (ArchiveDownloadError, ArchiveConnectionError) as e:
+                # A folder that the server says it does not have is missing from every mirror too
+                if is_folder_listing and isinstance(e, FileNotOnServer):
+                    raise
                 err = e
                 if i < len(base_urls) - 1:
                     getLogger("aqt.metadata").debug(
                         f"Connection to '{base_url}' failed. Retrying with fallback '{base_urls[i + 1]}'."
                     )
         raise err from err
+
+    def fetch_split_module_repos(self, repo_folder: str) -> Dict[str, str]:
+        """
+        Returns the repositories that Qt's server keeps beside the one at `repo_folder` for the
+        modules it split off, by module name: {"qtlocation": ".../qt6_6121/qt6_6121_qtlocation"}
+        for ".../qt6_6121/qt6_6121". Both paths are under the base URL.
+        """
+        parent, main_repo = posixpath.split(repo_folder.rstrip("/"))
+        html_doc = self.fetch_http(parent + "/", False)
+        folders = QtRepoProperty.split_module_repos(self.iterate_folders(html_doc, self.base_url), main_repo)
+        return {module: posixpath.join(parent, folder) for module, folder in folders.items()}
 
     def iterate_folders(self, html_doc: str, html_url: str, *, filter_category: str = "") -> Generator[str, None, None]:
         def link_to_folder(link: bs4.element.Tag) -> str:
@@ -1061,6 +1066,7 @@ class MetadataFactory:
         folder: str,
         predicate: Optional[Callable[[Element], bool]] = None,
         version: Optional[Version] = None,
+        with_split_module_repos: bool = False,
     ):
         # For IFW, variants live under 'ifw/<variant>'.
         if folder == "tools_ifw":
@@ -1081,9 +1087,35 @@ class MetadataFactory:
                     predicate=predicate if predicate else MetadataFactory._has_nonempty_downloads,
                 )
             )
+        if with_split_module_repos:
+            result.update(self._fetch_split_module_metadata(folder, predicate, version))
         return result
 
-    def _fetch_extension_metadata(self, url: str, predicate: Optional[Callable[[Element], bool]] = None):
+    def _fetch_split_module_metadata(
+        self, folder: str, predicate: Optional[Callable[[Element], bool]], version: Optional[Version]
+    ) -> Dict[str, Dict[str, str]]:
+        """Reads the repositories that Qt's server keeps beside the one at `folder` for the modules it
+        split off. A repository that cannot be listed or read is skipped with a warning."""
+        result: Dict[str, Dict[str, str]] = {}
+        if version is None or not QtRepoProperty.has_split_module_repos(version):
+            return result
+        logger = getLogger("aqt.metadata")
+        repo_folder = posixpath.join(self.archive_id.to_url(version), folder)
+        try:
+            repos = self.fetch_split_module_repos(repo_folder)
+        except (ArchiveDownloadError, ArchiveConnectionError) as e:
+            logger.warning(f"Skipping the modules Qt keeps beside '{repo_folder}': the folder cannot be listed. {e}")
+            return result
+        for repo in repos.values():
+            try:
+                result.update(self._fetch_repo_metadata(repo, predicate))
+            except ArchiveChecksumError:
+                raise
+            except (ArchiveDownloadError, ArchiveConnectionError) as e:
+                logger.warning(f"Skipping the modules in '{repo}': its Updates.xml cannot be read. {e}")
+        return result
+
+    def _fetch_repo_metadata(self, url: str, predicate: Optional[Callable[[Element], bool]] = None):
         rest_of_url = posixpath.join(url, "Updates.xml")
         xml = self.fetch_http(rest_of_url) if not Settings.ignore_hash else self.fetch_http(rest_of_url, False)
         return xml_to_modules(
@@ -1122,7 +1154,7 @@ class MetadataFactory:
                 candidates.append((folder, "", ext))
             for url, version_segment, name in candidates:
                 try:
-                    metadata = self._fetch_extension_metadata(url)
+                    metadata = self._fetch_repo_metadata(url)
                 except (ChecksumDownloadFailure, ArchiveDownloadError):
                     continue
                 package = f"extensions.{ext}.{qt_ver_str}.{version_segment}{arch}"
@@ -1137,7 +1169,7 @@ class MetadataFactory:
         # Example: re.compile(r"^(preview\.)?qt\.(qt5\.)?590\.(.+)$")
         pattern = re.compile(r"^(preview\.)?qt\.(qt" + str(version.major) + r"\.)?" + qt_ver_str + r"\.(.+)$")
         modules_meta = self._fetch_module_metadata(
-            self.archive_id.to_folder(version, qt_ver_str, extension), version=version
+            self.archive_id.to_folder(version, qt_ver_str, extension), version=version, with_split_module_repos=True
         )
 
         def to_module_arch(name: str) -> Tuple[Optional[str], Optional[str]]:
@@ -1189,7 +1221,10 @@ class MetadataFactory:
             return bool(pattern.match(effective_package_name(MetadataFactory.require_text(element, "Name"))))
 
         modules_meta = self._fetch_module_metadata(
-            self.archive_id.to_folder(version, qt_ver_str, extension), matches_arch, version=version
+            self.archive_id.to_folder(version, qt_ver_str, extension),
+            matches_arch,
+            version=version,
+            with_split_module_repos=True,
         )
         m: Dict[str, Dict[str, str]] = {}
         for key, value in modules_meta.items():
@@ -1210,7 +1245,9 @@ class MetadataFactory:
         ), "Internal misuse of fetch_modules_sde"
         qt_ver_str = self._get_qt_version_str(version)
         modules_meta = self._fetch_module_metadata(
-            self.archive_id.to_folder(version, qt_ver_str, QtRepoProperty.sde_ext(version))
+            self.archive_id.to_folder(version, qt_ver_str, QtRepoProperty.sde_ext(version)),
+            version=version,
+            with_split_module_repos=True,
         )
         # pattern: Match all names "qt.qt5.12345.doc.(\w+)
         pattern = re.compile(r"^qt\.(qt" + str(version.major) + r"\.)?" + qt_ver_str + r"\." + cmd_type + r"\.(.+)$")
@@ -1249,22 +1286,32 @@ class MetadataFactory:
                 name is not None and effective_package_name(name).endswith(f".{qt_version_str}.{arch}") and nonempty(element)
             )
 
+        def sources_of_modules(element: Element) -> bool:
+            _flavor = effective_package_name(MetadataFactory.require_text(element, "Name")).split(".")[-2]
+            return _flavor == arch and nonempty(element)
+
+        def not_found() -> List[str]:
+            return sorted(set(modules).difference(_name.split(".")[-2] for _name in mod_metadata.keys()))
+
         predicate = no_modules if not modules else all_modules if "all" in modules else specify_modules
+        folder = self.archive_id.to_folder(version, qt_version_str, extension)
         try:
             mod_metadata = self._fetch_module_metadata(
-                self.archive_id.to_folder(version, qt_version_str, extension), predicate=predicate, version=version
+                folder, predicate=predicate, version=version, with_split_module_repos="all" in modules
             )
+            if modules and "all" not in modules and not_found():
+                mod_metadata.update(self._fetch_split_module_metadata(folder, predicate, version))
+            elif is_sde and arch == "src":
+                # The sources of the modules split off Qt's own are part of Qt's sources
+                mod_metadata.update(self._fetch_split_module_metadata(folder, sources_of_modules, version))
         except (AttributeError, ValueError) as e:
             raise ArchiveListError(f"Downloaded metadata is corrupted. {e}") from e
 
         # Did we find all requested modules?
         if modules and "all" not in modules:
-            requested_set = set(modules)
-            actual_set = set([_name.split(".")[-2] for _name in mod_metadata.keys()])
-            not_found = sorted(requested_set.difference(actual_set))
-            if not_found:
+            if not_found():
                 raise CliInputError(
-                    f"The requested modules were not located: {not_found}", suggested_action=suggested_follow_up(self)
+                    f"The requested modules were not located: {not_found()}", suggested_action=suggested_follow_up(self)
                 )
 
         csv_lists = [mod["DownloadableArchives"] for mod in mod_metadata.values()]

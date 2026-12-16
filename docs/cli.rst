@@ -469,14 +469,6 @@ are described here:
 
         aqt install-* <host> <target> <Qt version> <arch> -m all
 
-.. option:: --UNSAFE-ignore-hash
-
-    UNSAFE, use at your own risk.
-    This disables the hash check of downloaded files from your mirror against the official hashes.
-    Equivalent to setting ``INSECURE_NOT_FOR_PRODUCTION_ignore_hash: True`` in ``aqt/settings.ini``.
-    It does not edit the configuration file and only affects the current session. It will print warnings.
-    Useful if the Qt official mirror is down and you trust a third-party mirror.
-
 .. option:: --UNSAFE-allow-missing-hash
 
     UNSAFE, use at your own risk.
@@ -490,7 +482,10 @@ are described here:
 .. option:: --archives <list of archives>
 
     [Advanced] Specify subset of archives to **limit** installed archives.
-    It will only affect the base Qt installation and the ``debug_info`` module.
+    It will only affect the base Qt installation and the ``debug_info`` module, and for
+    ``install-src`` also the sources of modules Qt 6.12.1 and newer keep in separate repositories.
+    ``install-qt`` warns about names the build has no archive for and installs the others, so one
+    list can serve several systems; ``install-doc`` stops on such a name.
     This is advanced option and not recommended to use for general usage.
     Main purpose is speed up CI/CD process by limiting installed modules.
     It can cause broken installation of Qt SDK.
@@ -637,7 +632,8 @@ There are various combinations to accept according to Qt version.
 
 .. option:: --dry-run
 
-    Perform a simulation of the installation process without making any changes. 
+    Perform a simulation of the installation process without making any changes. It lists the
+    archives an install would download, and leaves out those already installed.
 
 .. option:: --use-official-installer [email password]
 

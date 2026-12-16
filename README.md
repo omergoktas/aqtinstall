@@ -65,11 +65,12 @@ Compared with upstream [miurahr/aqtinstall](https://github.com/miurahr/aqtinstal
 
 - **Six-platform standalone binaries:** Every release ships PyInstaller executables for Linux, macOS, and Windows on both AMD64 and ARM64 (Linux binaries are built on Rocky Linux 9.0, glibc 2.34+).
 - **Qt Maintenance Tool patching:** Post-install patching covers desktop, cross-compiled, and `--noarchives` add-on installs (`qt.conf`, `target_qt.conf`, CMake and `.pri` files, `qt-cmake` wrappers, `.prl`/`.pc`/`.la` files, and Unix execute bits), pointing `qt.conf` and `target_qt.conf` at `Docs/Qt-<version>` and `Examples/Qt-<version>` only when those folders exist.
-- **Faster, resumable, cacheable installs:** Picks the fastest mirror and downloads large archives over multiple connections; skips already-installed archives so interrupted runs resume and adding modules downloads only the new ones; `--keep --archive-dest <dir>` reuses checksum-verified local archives as a download cache.
+- **Faster, resumable, cacheable installs:** Picks the fastest mirror and downloads large archives over multiple connections; skips already-installed archives so interrupted runs resume and adding modules downloads only the new ones; `--keep --archive-dest <dir>` reuses checksum-verified local archives as a download cache, which several installs can share.
+- **Qt 6.12.1's split modules:** Installs and lists the modules Qt keeps in separate repositories from 6.12.1 on, such as Qt Location and Qt 3D.
 - **Inspect and uninstall:** Adds `aqt list-installed` and `aqt uninstall-qt` (full builds or individual modules), and lets `install-qt` and `uninstall-qt` accept a Qt build's folder name (such as `gcc_arm64`) in place of host and architecture.
 - **Explicit host kit for cross builds:** `install-qt --host-folder <folder>` names the desktop host Qt used by Android, iOS, and WebAssembly builds instead of guessing.
 - **Qt Creator support:** Adds `aqt list-qtcreator` and `aqt install-qtcreator` for prebuilt Qt Creator packages from `official_releases` and `archive`.
-- **Stricter defaults and clean home directory:** Fails if an `Updates.xml` checksum cannot be downloaded (override with `--UNSAFE-allow-missing-hash`), pins every direct and transitive Python dependency, requires Python 3.12+, writes no `aqtinstall.log` unless `AQT_LOG_FILE` is set, and creates nothing in the home directory.
+- **Stricter defaults and clean home directory:** Fails if an `Updates.xml` checksum cannot be downloaded (override with `--UNSAFE-allow-missing-hash`), has no `--UNSAFE-ignore-hash`, pins every direct and transitive Python dependency, requires Python 3.12+, writes no `aqtinstall.log` unless `AQT_LOG_FILE` is set, and creates nothing in the home directory.
 
 See the [ChangeLog](docs/CHANGELOG.rst) for the full release history.
 

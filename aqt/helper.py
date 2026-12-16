@@ -43,11 +43,11 @@ import uuid
 from collections import deque
 from configparser import ConfigParser
 from configparser import Error as ConfigParserError
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from logging import Handler, getLogger
 from logging.handlers import QueueListener
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, local
 from typing import (
     Any,
     Callable,
@@ -81,6 +81,7 @@ from aqt.exceptions import (
     ArchiveDownloadError,
     ArchiveListError,
     ChecksumDownloadFailure,
+    FileNotOnServer,
 )
 
 
@@ -201,6 +202,28 @@ def _check_content_type(ct: str) -> bool:
     return any(ct.startswith(t) for t in candidate)
 
 
+# Each thread keeps one session for the small files it fetches, so that one connection to a server
+# serves them all, without a new TLS handshake for each Updates.xml and checksum
+_lookup_sessions = local()
+
+
+def _lookup_session() -> requests.Session:
+    """Returns this thread's session for small files, made anew when the retry settings change."""
+    key = (os.getpid(), Settings.max_retries_on_connection_error, Settings.backoff_factor)
+    cached: Optional[Tuple[Any, requests.Session]] = getattr(_lookup_sessions, "cached", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    if cached is not None:
+        cached[1].close()
+    session = requests.Session()
+    retries = requests.adapters.Retry(total=Settings.max_retries_on_connection_error, backoff_factor=Settings.backoff_factor)
+    adapter = requests.adapters.HTTPAdapter(max_retries=retries)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    _lookup_sessions.cached = (key, session)
+    return session
+
+
 def getUrl(url: str, timeout: Tuple[float, float], expected_hash: Optional[bytes] = None) -> str:
     """
     Gets a file from `url` via HTTP GET.
@@ -209,49 +232,40 @@ def getUrl(url: str, timeout: Tuple[float, float], expected_hash: Optional[bytes
     the caller is `get_hash`, which cannot know what the expected hash should be.
     """
     logger = getLogger("aqt.helper")
-    with requests.sessions.Session() as session:
-        retries = requests.adapters.Retry(
-            total=Settings.max_retries_on_connection_error, backoff_factor=Settings.backoff_factor
+    if Settings.hash_algorithm not in ("sha256", "sha1", "md5"):
+        raise ArchiveChecksumError(f"Unknown hash algorithm: {Settings.hash_algorithm}.\nPlease check settings.ini")
+    session = _lookup_session()
+    try:
+        r = session.get(url, allow_redirects=False, timeout=timeout)
+        num_redirects = 0
+        while 300 < r.status_code < 309 and num_redirects < 10:
+            num_redirects += 1
+            logger.debug("Asked to redirect({}) to: {}".format(r.status_code, r.headers["Location"]))
+            newurl = altlink(r.url, r.headers["Location"])
+            logger.info("Redirected: {}".format(urlparse(newurl).hostname))
+            r = session.get(newurl, stream=True, timeout=timeout)
+        if r.status_code != 200:
+            r.close()
+            msg = f"Failed to retrieve file at {url}\nServer response code: {r.status_code}, reason: {r.reason}"
+            # A mirror that Qt's server sent us to may only lack the file for now; Qt's server does not
+            raise (FileNotOnServer if r.status_code in (404, 410) and num_redirects == 0 else ArchiveDownloadError)(msg)
+        content: bytes = r.content
+    except (
+        ConnectionResetError,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.Timeout,
+    ) as e:
+        raise ArchiveConnectionError(f"Failure to connect to {url}: {type(e).__name__}") from e
+    filename = url.split("/")[-1]
+    actual_hash = hashlib.new(Settings.hash_algorithm, content, usedforsecurity=False).digest()
+    if expected_hash is not None and expected_hash != actual_hash:
+        raise ArchiveChecksumError(
+            f"Downloaded file {filename} is corrupted! Detect checksum error.\n"
+            f"Expect {expected_hash.hex()}: {url}\n"
+            f"Actual {actual_hash.hex()}: {filename}"
         )
-        adapter = requests.adapters.HTTPAdapter(max_retries=retries)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        try:
-            r = session.get(url, allow_redirects=False, timeout=timeout)
-            num_redirects = 0
-            while 300 < r.status_code < 309 and num_redirects < 10:
-                num_redirects += 1
-                logger.debug("Asked to redirect({}) to: {}".format(r.status_code, r.headers["Location"]))
-                newurl = altlink(r.url, r.headers["Location"])
-                logger.info("Redirected: {}".format(urlparse(newurl).hostname))
-                r = session.get(newurl, stream=True, timeout=timeout)
-        except (
-            ConnectionResetError,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-        ) as e:
-            raise ArchiveConnectionError(f"Failure to connect to {url}: {type(e).__name__}") from e
-        else:
-            if r.status_code != 200:
-                msg = f"Failed to retrieve file at {url}\nServer response code: {r.status_code}, reason: {r.reason}"
-                raise ArchiveDownloadError(msg)
-        result: str = r.text
-        filename = url.split("/")[-1]
-        if Settings.hash_algorithm == "sha256":
-            actual_hash = hashlib.sha256(bytes(result, "utf-8"), usedforsecurity=False).digest()
-        elif Settings.hash_algorithm == "sha1":
-            actual_hash = hashlib.sha1(bytes(result, "utf-8"), usedforsecurity=False).digest()
-        elif Settings.hash_algorithm == "md5":
-            actual_hash = hashlib.md5(bytes(result, "utf-8"), usedforsecurity=False).digest()
-        else:
-            raise ArchiveChecksumError(f"Unknown hash algorithm: {Settings.hash_algorithm}.\nPlease check settings.ini")
-        if expected_hash is not None and expected_hash != actual_hash:
-            raise ArchiveChecksumError(
-                f"Downloaded file {filename} is corrupted! Detect checksum error.\n"
-                f"Expect {expected_hash.hex()}: {url}\n"
-                f"Actual {actual_hash.hex()}: {filename}"
-            )
-    return result
+    return r.text
 
 
 class ConnectionBudget:
@@ -337,25 +351,29 @@ def _download_binary_file(
                 if 300 < r.status_code < 309:
                     logger.debug("Asked to redirect({}) to: {}".format(r.status_code, r.headers["Location"]))
                     newurl = altlink(r.url, r.headers["Location"])
+                    if _has_failed(newurl):
+                        newurl = next((m for m in _other_mirrors(url, newurl) if not _has_failed(m)), newurl)
                     logger.info("Redirected: {}".format(urlparse(newurl).hostname))
                     r = session.get(newurl, stream=True, timeout=timeout)
         except requests.exceptions.ConnectionError as e:
             raise ArchiveConnectionError(f"Connection error: {e.args}") from e
         except requests.exceptions.Timeout as e:
             raise ArchiveConnectionError(f"Connection timeout: {e.args}") from e
-        else:
-            if r.status_code != 200 and r.url != url:
-                r = _answer_of_another_mirror(session, url, r, timeout)
-            if r.status_code != 200:
-                # An error page is no archive: saving it would only fail the checksum later.
-                # No server delivered, so the caller may try a fallback one.
-                raise ArchiveConnectionError(
-                    f"Failed to download {filename} from {urlparse(r.url).hostname}\n"
-                    f"Server response code: {r.status_code}, reason: {r.reason}"
-                )
-            hash = hashlib.new(hash_algo, usedforsecurity=False)
-            size = int(r.headers.get("Content-Length") or 0)
-            connections = min(Settings.connections, size // BYTES_PER_RANGE)
+        if r.status_code != 200 and r.url != url:
+            r = _answer_of_another_mirror(session, url, r, timeout)
+        if r.status_code != 200:
+            # An error page is no archive: saving it would only fail the checksum later.
+            # No server delivered, so the caller may try a fallback one.
+            raise ArchiveConnectionError(
+                f"Failed to download {filename} from {urlparse(r.url).hostname}\n"
+                f"Server response code: {r.status_code}, reason: {r.reason}"
+            )
+        hash = hashlib.new(hash_algo, usedforsecurity=False)
+        size = int(r.headers.get("Content-Length") or 0)
+        connections = min(Settings.connections, size // BYTES_PER_RANGE)
+        _remove_abandoned_parts(out)
+        part = out.with_name(f"{out.name}.{os.getpid()}-{uuid.uuid4().hex[:12]}.part")
+        try:
             if connections > 1 and r.headers.get("Accept-Ranges", "").lower() == "bytes":
                 # Large enough to be worth several connections, and the server hands out ranges of it:
                 # give the one connection back, and wait for as many as the file is worth
@@ -371,30 +389,84 @@ def _download_binary_file(
                     servers += _other_mirrors(url, r.url)[: Settings.max_mirrors_tested - 1]
                 # A file that has all of the install's connections may open more, since no other is downloading
                 most = Settings.max_connections if connections == Settings.connections else connections
-                _download_in_ranges(servers, out, size, connections, timeout, most)
-                with open(out, "rb") as fd:
+                senders = _download_in_ranges(servers, part, size, connections, timeout, most)
+                with open(part, "rb") as fd:
                     for chunk in iter(lambda: fd.read(1 << 20), b""):
                         hash.update(chunk)
             else:
+                senders = [r.url] if r.url else []
                 try:
-                    with open(out, "wb") as fd:
+                    with open(part, "wb") as fd:
                         for chunk in r.iter_content(chunk_size=1 << 20):
                             fd.write(chunk)
                             hash.update(chunk)
                         fd.flush()
                 except requests.exceptions.ReadTimeout as e:
                     raise ArchiveConnectionError(f"Read timeout: {e.args}") from e
-                except requests.exceptions.RequestException as e:
+                except (requests.exceptions.RequestException, ConnectionError, TimeoutError) as e:
                     # The connection broke in the middle of the file, so the caller may try another server
                     raise ArchiveConnectionError(f"Connection to {urlparse(r.url).hostname} broke: {e}") from e
+                except OSError:
+                    # Such as a full disk, which the caller reports as such
+                    raise
                 except Exception as e:
                     raise ArchiveDownloadError(f"Download of {filename} has error: {e}") from e
             if exp is not None and hash.digest() != exp:
+                # The next attempt goes to another server, not to the one that sent a broken file
+                for sender in senders:
+                    if _server_of(sender) != sender:
+                        _servers_known[_server_of(sender)] = ServerFacts(0.0, 0.0)
                 raise ArchiveChecksumError(
                     f"Downloaded file {filename} is corrupted! Detect checksum error.\n"
                     f"Expect {exp.hex()}: {url}\n"
                     f"Actual {hash.digest().hex()}: {out.name}"
                 )
+            _put_in_place(part, out, hash_algo, exp)
+        finally:
+            with suppress(OSError):
+                part.unlink(missing_ok=True)
+
+
+def _put_in_place(part: Path, out: Path, hash_algo: str, exp: Optional[bytes]) -> None:
+    """
+    Moves a finished download from `part` to `out` in one step, so that another run that shares
+    the archive folder never sees `out` half written. Where `out` cannot be replaced, as on Windows
+    while another run has it open, the file there serves when it has the right checksum: that run
+    downloaded the same archive first.
+    """
+    for wait in (0.1, 0.2, 0.4, 0.8, 1.6, None):
+        try:
+            os.replace(part, out)
+            return
+        except PermissionError:
+            if exp is not None and file_has_hash(out, hash_algo, exp):
+                return
+            if wait is None:
+                raise
+            # A virus scanner may hold a file it just saw written for a moment
+            time.sleep(wait)
+
+
+# A download in progress writes to its part file all the time, so one nobody wrote to for this long
+# was left by a run that was killed, which no `finally` of it could clean up
+ABANDONED_PART_AGE = 3600
+
+
+def _remove_abandoned_parts(out: Path) -> None:
+    """Deletes the part files of earlier downloads of `out` that a killed run left in its folder."""
+    with suppress(OSError):
+        for name in os.listdir(out.parent):
+            if name.startswith(out.name + ".") and name.endswith(".part"):
+                with suppress(OSError):
+                    path = out.parent / name
+                    if time.time() - path.stat().st_mtime > ABANDONED_PART_AGE:
+                        path.unlink()
+
+
+def _has_failed(url: str) -> bool:
+    """Tells whether the server of the file at `url` is known to have failed during this install."""
+    facts = _servers_known.get(_server_of(url))
+    return facts is not None and facts.bandwidth == 0
 
 
 # What one connection asks a mirror for at a time. A file gets one connection for each such range
@@ -434,6 +506,28 @@ MEGABITS_BEFORE_EXTRA_CONNECTIONS = 8
 # most every so often, so that each one's effect shows before the next.
 SECONDS_OF_SPEED_AT_LEAST = 1.0
 SECONDS_BETWEEN_EXTRA_CONNECTIONS = 0.5
+# A connection asks a server for a range this many times before it leaves the server, and more
+# often when the server is the last one left, since leaving that one ends the download. It waits
+# before each new attempt, twice as long each time, up to SECONDS_OF_SILENCE_AT_MOST.
+RANGE_ATTEMPTS_PER_SERVER = 3
+RANGE_ATTEMPTS_ON_THE_LAST_SERVER = 6
+SECONDS_BEFORE_ANOTHER_ATTEMPT = 0.5
+# Answers that asking again does not change, so a connection leaves the server at once: every
+# client error but 408 Request Timeout and 429 Too Many Requests
+FINAL_ANSWERS = frozenset(range(400, 500)) - {408, 429}
+
+
+class _RangeRefused(ArchiveConnectionError):
+    """A server's error answer to a request for a range."""
+
+    def __init__(self, *args, status_code: int = 0, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.status_code = status_code
+
+
+def _seconds_before_attempt(failures: int) -> float:
+    """The seconds a connection waits before it asks a server again after `failures` failures in a row."""
+    return min(SECONDS_BEFORE_ANOTHER_ATTEMPT * 2 ** (failures - 1), SECONDS_OF_SILENCE_AT_MOST)
 
 
 class ServerFacts(NamedTuple):
@@ -581,7 +675,9 @@ def _download_range(
     with session.get(url, headers=headers, stream=True, timeout=patience) as r:
         answered = time.monotonic()
         if r.status_code != 206:
-            raise ArchiveConnectionError(f"{urlparse(url).hostname} answered a request for a range with {r.status_code}")
+            raise _RangeRefused(
+                f"{urlparse(url).hostname} answered a request for a range with {r.status_code}", status_code=r.status_code
+            )
         chunks = []
         received = 0
         # Small chunks, so that a slow connection notices soon that it may stop
@@ -598,7 +694,7 @@ def _download_range(
 
 def _download_in_ranges(
     servers: List[str], out: Path, size: int, connections: int, timeout: Tuple[float, float], most_connections: int = 0
-) -> None:
+) -> List[str]:
     """
     Downloads a file of `size` bytes into `out` over several connections to the best of `servers`.
 
@@ -618,8 +714,10 @@ def _download_in_ranges(
     bandwidth, so a server in use cannot be held against another one's test, which had it alone;
     it is held against itself. Once it has slowed down so much that the next best server, going
     by the tests, would deliver a third more, the connections move over to that server, and the
-    one left is not returned to during this download. A server that fails, or sends nothing for
-    a few seconds, is left the same way.
+    one left is not returned to during this download. A server that fails a range, or sends
+    nothing for a few seconds, is asked again a few times, after a short wait, and then left the
+    same way; the last server left is asked more often, since leaving it ends the download. A
+    server that answers that it will not deliver the range, such as with 404, is left at once.
     When no server is left, the download fails with ArchiveConnectionError.
 
     The download starts with `connections` connections and, given a `most_connections` above
@@ -634,10 +732,12 @@ def _download_in_ranges(
     still busy: such a one only holds a network connection, and ends by itself. So a slow test or a
     stalled connection cannot hold up the end of the download.
 
-    The caller checks the finished file against its checksum, as for any download.
+    The caller checks the finished file against its checksum, as for any download. Returns the
+    servers that delivered a part of it.
     """
     logger = getLogger("aqt.helper")
     Range = Tuple[int, int]
+    filename = posixpath.basename(urlparse(servers[0]).path)
 
     def host(server: str) -> str:
         return urlparse(server).netloc
@@ -652,6 +752,9 @@ def _download_in_ranges(
         if _server_of(server) in shared and shared[_server_of(server)].bandwidth > 0
     }
     left: Set[str] = {server for server in servers if _server_of(server) in shared and server not in known}
+    if len(left) == len(servers):
+        # Every server failed earlier in this install: asking them again beats giving up at once
+        left.clear()
     tested: List[str] = []
     if not known and len(servers) > 1:
         candidates = servers[:connections]
@@ -693,7 +796,7 @@ def _download_in_ranges(
             remaining = [server for server in servers if server not in left]
             if not remaining:
                 hostnames = [host(server) for server in servers]
-                raise ArchiveConnectionError(f"Failed to download {out.name}: none of the servers delivered it: {hostnames}")
+                raise ArchiveConnectionError(f"Failed to download {filename}: none of the servers delivered it: {hostnames}")
             return _best_server(remaining, known)
 
     def leave(server: str, reason: str) -> None:
@@ -701,7 +804,7 @@ def _download_in_ranges(
             if server not in left:
                 left.add(server)
                 _servers_known[_server_of(server)] = ServerFacts(0.0, 0.0)
-                logger.debug(f"{host(server)} is used no more for {out.name}: {reason}")
+                logger.debug(f"{host(server)} is used no more for {filename}: {reason}")
 
     def learn(server: str, count: int, seconds: float, latency: float, is_test: bool, is_warm: bool) -> None:
         """Takes in what one range showed of `server`, and leaves the server when it has fallen behind."""
@@ -752,10 +855,19 @@ def _download_in_ranges(
         def is_needless() -> bool:
             return finished.is_set() or taken in fetched
 
+        def attempts_on(server: str) -> int:
+            with lock:
+                remaining = [other for other in servers if other not in left]
+            return RANGE_ATTEMPTS_ON_THE_LAST_SERVER if remaining == [server] else RANGE_ATTEMPTS_PER_SERVER
+
         server = test_server
+        failures = 0
         while True:
+            if is_needless():
+                return None
             if server is None or server in left:
                 server = best()
+                failures = 0
             try:
                 answer = _download_range(session, server, taken[0], taken[1], timeout, is_needless)
             except (requests.exceptions.RequestException, ArchiveConnectionError) as e:
@@ -773,6 +885,12 @@ def _download_in_ranges(
                         started.pop(taken, None)
                     logger.debug(f"{host(server)} takes {limit} connections at once and no more: {e}")
                     return None
+                failures += 1
+                if getattr(e, "status_code", 0) not in FINAL_ANSWERS and failures < attempts_on(server):
+                    logger.debug(f"{host(server)} failed a range of {filename}, attempt {failures}: {e}")
+                    if finished.wait(_seconds_before_attempt(failures)):
+                        return None
+                    continue
                 leave(server, str(e))
                 server = None
                 continue
@@ -818,7 +936,7 @@ def _download_in_ranges(
         return max(connections, min(worth, most_connections, limit or most_connections))
 
     connected = [connections]
-    logger.debug(f"Downloading {out.name} over {connections} connections; servers: {[host(server) for server in servers]}")
+    logger.debug(f"Downloading {filename} over {connections} connections; servers: {[host(server) for server in servers]}")
     # Daemon threads, since the download does not wait for a connection that is still busy at its end
     for number in range(connections):
         Thread(target=connection, args=(number, False), daemon=True).start()
@@ -861,11 +979,12 @@ def _download_in_ranges(
         own_errors = [error for error in errors if not isinstance(error, ArchiveConnectionError)]
         if own_errors or errors:
             raise (own_errors or errors)[0]
-        raise ArchiveConnectionError(f"Failed to download {out.name}: {total - len(written)} ranges are missing")
+        raise ArchiveConnectionError(f"Failed to download {filename}: {total - len(written)} ranges are missing")
     with lock:
         most = max(delivered, key=lambda server: delivered[server])
         share = 100 * delivered[most] // max(sum(delivered.values()), 1)
-    logger.info(f"Downloaded {out.name} over {connected[0]} connections, {share}% of it from {host(most)}")
+    logger.info(f"Downloaded {filename} over {connected[0]} connections, {share}% of it from {host(most)}")
+    return list(delivered)
 
 
 def retry_on_errors(action: Callable[[], Any], acceptable_errors: Tuple, num_retries: int, name: str) -> Any:
@@ -894,13 +1013,9 @@ def retry_on_bad_connection(function: Callable[[str], Any], base_url: str) -> An
         return function(fallback_url)
 
 
-def iter_list_reps(_list: List, num_reps: int) -> Generator:
-    list_index = 0
-    for i in range(num_reps):
-        yield _list[list_index]
-        list_index += 1
-        if list_index >= len(_list):
-            list_index = 0
+# get_hash starts no new attempt after this many seconds; each attempt also retries a failed
+# connection itself, max_retries_on_connection_error times
+SECONDS_TO_RETRIEVE_A_HASH_AT_MOST = 60.0
 
 
 def get_hash(archive_path: str, algorithm: str, timeout: Tuple[float, float]) -> bytes:
@@ -915,7 +1030,12 @@ def get_hash(archive_path: str, algorithm: str, timeout: Tuple[float, float]) ->
     """
     logger = getLogger("aqt.helper")
     hash_lengths = {"sha256": 64, "sha1": 40, "md5": 32}
-    for base_url in iter_list_reps(Settings.trusted_mirrors, Settings.max_retries_to_retrieve_hash):
+    mirrors = list(Settings.trusted_mirrors)
+    deadline = time.monotonic() + SECONDS_TO_RETRIEVE_A_HASH_AT_MOST
+    attempts = 0
+    while mirrors and attempts < Settings.max_retries_to_retrieve_hash and time.monotonic() < deadline:
+        base_url = mirrors[attempts % len(mirrors)]
+        attempts += 1
         url = posixpath.join(base_url, f"{archive_path}.{algorithm}")
         logger.debug(f"Attempt to download checksum at {url}")
         try:
@@ -924,6 +1044,8 @@ def get_hash(archive_path: str, algorithm: str, timeout: Tuple[float, float]) ->
             _hash = r.split(" ")[0]
             if len(_hash) == hash_lengths[algorithm]:
                 return binascii.unhexlify(_hash)
+        except FileNotOnServer:
+            mirrors.remove(base_url)
         except (ArchiveConnectionError, ArchiveDownloadError, binascii.Incomplete, binascii.Error):
             pass
     filename = archive_path.split("/")[-1]
@@ -1098,7 +1220,6 @@ class SettingsClass:
         "config": None,
         "configfile": None,
         "loggingconf": None,
-        "_ignore_hash_override": None,
         "_allow_missing_hash": False,
         "_temp_dir": None,
         "_lock": Lock(),
@@ -1107,7 +1228,6 @@ class SettingsClass:
     def __init__(self) -> None:
         self.config: Optional[ConfigParser]
         self._lock: Lock
-        self._ignore_hash_override: Optional[bool] = None
         self._allow_missing_hash: bool
         self._temp_dir: Optional[str]
         self._initialize()
@@ -1132,10 +1252,6 @@ class SettingsClass:
         self._initialize()
         assert self.config is not None
         return self.config
-
-    def set_ignore_hash_for_session(self, value: bool) -> None:
-        """Override the INSECURE_NOT_FOR_PRODUCTION_ignore_hash setting for the current session without modifying config."""
-        self._ignore_hash_override = value
 
     def set_allow_missing_hash_for_session(self, value: bool) -> None:
         """
@@ -1263,8 +1379,6 @@ class SettingsClass:
 
     @property
     def ignore_hash(self):
-        if self._ignore_hash_override is not None:
-            return self._ignore_hash_override
         return self.config.getboolean("requests", "INSECURE_NOT_FOR_PRODUCTION_ignore_hash", fallback=False)
 
     @property
@@ -1282,10 +1396,6 @@ class SettingsClass:
     @property
     def fallbacks(self):
         return self.config.getlist("mirrors", "fallbacks", fallback=[])
-
-    @property
-    def zipcmd(self):
-        return self.config.get("aqt", "7zcmd", fallback="7z")
 
     @property
     def kde_patches(self):

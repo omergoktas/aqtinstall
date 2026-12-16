@@ -51,6 +51,10 @@ class ArchiveDownloadError(AqtException):
     pass
 
 
+class FileNotOnServer(ArchiveDownloadError):
+    """The server that was asked for a file answered that it has no such file, which asking again does not change."""
+
+
 class ArchiveChecksumError(ArchiveDownloadError):
     pass
 
@@ -137,5 +141,24 @@ class OutOfDiskSpace(AqtException):
     pass
 
 
+class FileInUseError(PermissionError):
+    """A file that another program holds open on Windows, which stays this type on its way from a worker."""
+
+
 class DiskAccessNotPermitted(AqtException):
-    pass
+    @classmethod
+    def naming_the_file(
+        cls, message: str, error: OSError, suggested_action: Optional[List[str]] = None
+    ) -> "DiskAccessNotPermitted":
+        """Returns the error with `message`, followed by why the system refused and the file it
+        refused. On Windows a file that another program holds open says so in plain words."""
+        actions = list(suggested_action or [])
+        # Windows' ERROR_SHARING_VIOLATION
+        if isinstance(error, FileInUseError) or getattr(error, "winerror", None) == 32:
+            reason = "The file is in use by another program"
+            actions.insert(0, "Close the program that uses the file, such as a running Qt app or Qt Creator.")
+        else:
+            reason = error.strerror or str(error)
+        if error.filename:
+            reason = f"{reason}: '{error.filename}'" if reason else f"'{error.filename}'"
+        return cls(f"{message}: {reason}" if reason else message, suggested_action=actions)

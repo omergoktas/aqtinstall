@@ -162,3 +162,58 @@ def test_get_host_and_arch_takes_the_native_arm64_build():
         "windows_arm64",
         "win64_msvc2022_arm64",
     )
+
+
+# The folders that Qt's server held beside its main repositories of Qt 6.12.1 on 16 December 2026
+ANDROID_6121 = [
+    "qt6_6121_arm64_v8a",
+    "qt6_6121_arm64_v8a_qt3d",
+    "qt6_6121_arm64_v8a_qtlocation",
+    "qt6_6121_x86",
+    "qt6_6121_x86_qt3d",
+    "qt6_6121_x86_qtlocation",
+    "qt6_6121_x86_64",
+    "qt6_6121_x86_64_qt3d",
+    "qt6_6121_x86_64_qtlocation",
+]
+WINDOWS_6121 = [
+    f"qt6_6121_{build}{module}"
+    for build in ("llvm_mingw", "mingw", "msvc2022_64", "msvc2022_arm64_cross_compiled")
+    for module in ("", "_qt3d", "_qtlocation")
+]
+SOURCES_6121 = [
+    "qt6_6120_unix_line_endings_src",
+    "qt6_6121_unix_line_endings_src",
+    "qt6_6121_unix_line_endings_src_qt3d",
+    "qt6_6121_unix_line_endings_src_qtlocation",
+    "qt6_6121_windows_line_endings_src",
+    "qt6_6121_windows_line_endings_src_qt3d",
+]
+
+
+@pytest.mark.parametrize(
+    "folders, main_repo, expected",
+    [
+        (["qt6_6121", "qt6_6121_qt3d", "qt6_6121_qtlocation"], "qt6_6121", ["qt3d", "qtlocation"]),
+        (ANDROID_6121, "qt6_6121_x86", ["qt3d", "qtlocation"]),
+        (ANDROID_6121, "qt6_6121_x86_64", ["qt3d", "qtlocation"]),
+        (ANDROID_6121, "qt6_6121_armv7", []),
+        (WINDOWS_6121, "qt6_6121_mingw", ["qt3d", "qtlocation"]),
+        (WINDOWS_6121, "qt6_6121_msvc2022_64", ["qt3d", "qtlocation"]),
+        (WINDOWS_6121, "qt6_6121_msvc2022_arm64_cross_compiled", ["qt3d", "qtlocation"]),
+        (SOURCES_6121, "qt6_6121_unix_line_endings_src", ["qt3d", "qtlocation"]),
+        (SOURCES_6121, "qt6_6121_windows_line_endings_src", ["qt3d"]),
+        (["qt6_6121_wasm_singlethread", "qt6_6121_wasm_multithread"], "qt6_6121_wasm_singlethread", []),
+        # A module Qt splits off later is found by its folder alone
+        (["qt6_6131", "qt6_6131_qtmultimedia", "qt6_6131_qt5compat"], "qt6_6131", ["qt5compat", "qtmultimedia"]),
+    ],
+)
+def test_split_module_repos(folders, main_repo, expected):
+    repos = QtRepoProperty.split_module_repos(folders, main_repo)
+    assert list(repos) == expected
+    assert all(folder == f"{main_repo}_{module}" for module, folder in repos.items())
+
+
+@pytest.mark.parametrize("version, expected", [("6.11.3", False), ("6.12.0", False), ("6.12.1", True), ("6.13.0", True)])
+def test_has_split_module_repos(version, expected):
+    assert QtRepoProperty.has_split_module_repos(Version(version)) is expected

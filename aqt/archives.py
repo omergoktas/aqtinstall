@@ -38,6 +38,7 @@ from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 
 from aqt.exceptions import (
+    ArchiveConnectionError,
     ArchiveDownloadError,
     ArchiveListError,
     ChecksumDownloadFailure,
@@ -157,23 +158,16 @@ class PackageUpdate:
     name: str
     display_name: str
     description: str
-    release_date: str
     full_version: str
-    dependencies: Iterable[str]
-    auto_dependon: Iterable[str]
     downloadable_archives: Iterable[str]
     archive_install_paths: Iterable[str]
-    default: bool
-    virtual: bool
     base: str
 
     def __post_init__(self):
-        for iter_of_str in self.dependencies, self.auto_dependon, self.downloadable_archives, self.archive_install_paths:
+        for iter_of_str in self.downloadable_archives, self.archive_install_paths:
             assert isinstance(iter_of_str, Iterable) and not isinstance(iter_of_str, str)
-        for _str in self.name, self.display_name, self.description, self.release_date, self.full_version, self.base:
+        for _str in self.name, self.display_name, self.description, self.full_version, self.base:
             assert isinstance(_str, str)
-        for boolean in self.default, self.virtual:
-            assert isinstance(boolean, bool)
 
     @property
     def version(self):
@@ -206,9 +200,6 @@ class Updates:
     def __init__(self) -> None:
         self.package_updates = []
 
-    def extend(self, other):
-        self.package_updates.extend(other.package_updates)
-
     @staticmethod
     def fromstring(base, update_xml_text: str):
         try:
@@ -222,13 +213,8 @@ class Updates:
             display_name = updates._get_text(packageupdate.find("DisplayName"))
             full_version = updates._get_text(packageupdate.find("Version"))
             package_desc = updates._get_text(packageupdate.find("Description"))
-            release_date = updates._get_text(packageupdate.find("ReleaseDate"))
-            dependencies = updates._get_list(packageupdate.find("Dependencies"))
-            auto_dependon = updates._get_list(packageupdate.find("AutoDependOn"))
             archives = updates._get_list(packageupdate.find("DownloadableArchives"))
             archive_install_paths = updates._get_list(None)
-            default = updates._get_boolean(packageupdate.find("Default"))
-            virtual = updates._get_boolean(packageupdate.find("Virtual"))
             if packageupdate.find(extract_xpath) is not None:
                 arc_args = map(
                     lambda x: x.text,
@@ -245,14 +231,9 @@ class Updates:
                     pkg_name,
                     display_name,
                     package_desc,
-                    release_date,
                     full_version,
-                    dependencies,
-                    auto_dependon,
                     archives,
                     archive_install_paths,
-                    default,
-                    virtual,
                     base,
                 )
             )
@@ -278,27 +259,6 @@ class Updates:
                 result.append(update)
         return result
 
-    def merge(self, other):
-        self.package_updates.extend(other.package_updates)
-
-    def get_depends(self, target: str) -> Iterable[str]:
-        # initialize
-        filo = [target]
-        packages = []
-        visited = []
-        # dfs look-up
-        while len(filo) > 0:
-            next = filo.pop()
-            packages.append(next)
-            for entry in self.package_updates:
-                if entry.name == next:
-                    visited.append(next)
-                    if entry.dependencies is not None:
-                        for depend in entry.dependencies:
-                            if depend not in visited:
-                                filo.append(depend)
-        return packages
-
     def _get_text(self, item: Optional[Element]) -> str:
         if item is not None and item.text is not None:
             return item.text
@@ -309,9 +269,6 @@ class Updates:
             return ssplit(item.text)
         else:
             return []
-
-    def _get_boolean(self, item) -> bool:
-        return bool("true" == item)
 
 
 class QtArchives:
@@ -469,6 +426,26 @@ class QtArchives:
         else:
             name = f"qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
         self._get_archives_base(name)
+        self._warn_on_unknown_archives()
+
+    def _warn_on_unknown_archives(self) -> None:
+        """Warns about names in `--archives` that no archive of this Qt has. Qt's archives differ by
+        system, such as icu, which Linux has and macOS does not, so one list may serve them all."""
+        if not self.subarchives or not self.is_include_base_package:
+            return
+        found = {
+            package.name
+            for package in self.archives
+            if self.should_filter_archives(effective_package_name(package.pkg_update_name))
+        }
+        # install-qt adds the names of --modules to --archives
+        modules = {module.split("@", 1)[0] for module in self.mod_list}
+        unknown = [archive for archive in dict.fromkeys(self.subarchives) if archive not in found | modules]
+        if unknown:
+            self.logger.warning(
+                f"Qt {self.version} for {self.os_name} {self.target} {self.arch} has no archive named "
+                f"{', '.join(unknown)}, so --archives skips {'it' if len(unknown) == 1 else 'them'}."
+            )
 
     def _resolve_os_segment(self) -> str:
         """Return the OS segment used in the repository path.
@@ -505,7 +482,46 @@ class QtArchives:
         if self.version >= Version("6.8.0"):
             update_xmls.extend(self._collect_extension_update_xmls(os_segment))
 
-        self._parse_update_xmls(update_xmls, self._target_packages())
+        target_packages = self._target_packages()
+        for update_xml in update_xmls:
+            self._parse_update_xml(update_xml.target_folder, update_xml.xml_text, target_packages)
+        self._parse_split_module_repos(os_target_folder, os_segment, target_packages)
+        self._check_all_found(target_packages)
+
+    def _needs_split_module_repos(self, target_packages: ModuleToPackage) -> bool:
+        """Tells whether the repositories that Qt's server keeps beside the main one for the modules
+        it split off must be read: for `--modules all`, and while a module asked for is not found."""
+        return self.all_extra or len(target_packages) > 0
+
+    def _takes_all_of_split_module_repos(self) -> bool:
+        """Tells whether every package of the repositories split off the main one is taken."""
+        return False
+
+    def _parse_split_module_repos(self, os_target_folder: str, os_segment: str, target_packages: ModuleToPackage) -> None:
+        """Reads the repositories that Qt's server keeps beside the one at `os_target_folder` for the
+        modules it split off, such as qt6_6121_qtlocation beside qt6_6121, as far as they are needed,
+        those named after a module asked for first."""
+        if not QtRepoProperty.has_split_module_repos(self.version) or not self._needs_split_module_repos(target_packages):
+            return
+        host = "all_os" if os_segment == "all_os" else self.os_name
+        metadata = MetadataFactory(ArchiveId("qt", host, self.target), base_url=self.base)
+        try:
+            repos = metadata.fetch_split_module_repos(os_target_folder)
+        except (ArchiveDownloadError, ArchiveConnectionError) as e:
+            self.logger.warning(
+                f"Skipping the modules Qt keeps beside '{os_target_folder}': the folder cannot be listed. {e}"
+            )
+            return
+        asked_for = {module.split(".", 1)[0].split("@", 1)[0] for module in target_packages.get_modules()}
+        for module, repo in sorted(repos.items(), key=lambda item: item[0] not in asked_for):
+            if not self._needs_split_module_repos(target_packages):
+                break
+            update_xml_text = self._download_update_xml(posixpath.join(repo, "Updates.xml"), silent=True)
+            if update_xml_text is None:
+                self.logger.warning(f"Skipping the modules in '{repo}': it has no Updates.xml.")
+                continue
+            self.logger.info(f"Found the repository of {module}")
+            self._parse_update_xml(repo, update_xml_text, target_packages, self._takes_all_of_split_module_repos())
 
     def _compute_extension_arch(self, os_segment: str) -> Optional[str]:
         """Normalize the arch segment for extension repositories (Qt >= 6.8).
@@ -615,19 +631,26 @@ class QtArchives:
         return getUrl(url, self.timeout, xml_hash)
 
     def _parse_update_xml(
-        self, os_target_folder: str, update_xml_text: str, target_packages: Optional[ModuleToPackage]
+        self,
+        os_target_folder: str,
+        update_xml_text: str,
+        target_packages: Optional[ModuleToPackage],
+        take_all: bool = False,
     ) -> None:
+        """Adds the archives of the packages in `update_xml_text` that the install takes: those of
+        `target_packages`, which it removes from it, or with `--modules all` or `take_all` every one."""
         if not target_packages:
             target_packages = ModuleToPackage({})
         update_xml = Updates.fromstring(self.base, update_xml_text)
         base_url = self.base
-        if self.all_extra:
+        take_all = take_all or self.all_extra
+        if take_all:
             package_updates = update_xml.get_from(self.arch, self.is_include_base_package)
         else:
             package_updates = update_xml.get_from(self.arch, self.is_include_base_package, target_packages)
         for packageupdate in package_updates:
             module = self._module_of(packageupdate, target_packages)
-            if not self.all_extra:
+            if not take_all:
                 target_packages.remove_module_for_package(packageupdate.effective_name)
             should_filter_archives: bool = bool(self.subarchives) and self.should_filter_archives(
                 packageupdate.effective_name
@@ -690,6 +713,9 @@ class QtArchives:
             target_packages = ModuleToPackage({})
         for update_xml in update_xmls:
             self._parse_update_xml(update_xml.target_folder, update_xml.xml_text, target_packages)
+        self._check_all_found(target_packages)
+
+    def _check_all_found(self, target_packages: ModuleToPackage) -> None:
         # if we have located every requested package, then target_packages will be empty
         if not self.all_extra and len(target_packages) > 0:
             message = f"The packages {target_packages} were not found while parsing XML of package information!"
@@ -798,6 +824,16 @@ class SrcDocExamplesArchives(QtArchives):
     def _collect_extension_update_xmls(self, os_segment: str) -> List[UpdateXmls]:
         return []  # Extensions keep no src/doc/examples beside the main package here
 
+    def should_filter_archives(self, package_name: str) -> bool:
+        # Qt's sources are one package, and since Qt 6.12.1 one more for each module split off
+        return self.flavor == "src" or super().should_filter_archives(package_name)
+
+    def _takes_all_of_split_module_repos(self) -> bool:
+        return self.flavor == "src" and self.is_include_base_package
+
+    def _needs_split_module_repos(self, target_packages: ModuleToPackage) -> bool:
+        return self._takes_all_of_split_module_repos() or super()._needs_split_module_repos(target_packages)
+
     def _get_archives(self):
         name = f"qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
         self._get_archives_base(name)
@@ -884,10 +920,8 @@ class ToolArchives(QtArchives):
         if name == "tools_ifw":
             ifw_version = self.arch.replace("qt.tools.ifw.", "tools_ifw_")
             os_target_folder = posixpath.join("online/qtsdkrepository", os_segment, "ifw", ifw_version)
-            self._debug_repo_choice = "ifw"
         else:
             os_target_folder = posixpath.join("online/qtsdkrepository", os_segment, self.target, name)
-            self._debug_repo_choice = "desktop"
         return os_target_folder
 
     def _parse_update_xml(self, os_target_folder: str, update_xml_text: str, *ignored: Any) -> None:

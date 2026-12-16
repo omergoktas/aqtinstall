@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import re
 from itertools import groupby
@@ -539,7 +540,7 @@ def test_module_of_a_package_nobody_named(monkeypatch):
     qt_archives = make_qt_archives([], ["all"], True)
 
     def module_of(name: str) -> str:
-        update = PackageUpdate(name, "", "", "", "5.14.0-0-1", [], [], [], [], False, False, "")
+        update = PackageUpdate(name, "", "", "5.14.0-0-1", [], [], "")
         return qt_archives._module_of(update, ModuleToPackage({}))
 
     assert module_of("qt.qt5.5140.win32_mingw73") == ""
@@ -571,61 +572,12 @@ def test_parse_updates(in_file: str, expect_out_file: str):
             for expect in expect_update:
                 if expect["Name"] == entry.name:
                     assert entry.full_version == expect["Version"]
-                    assert entry.release_date == expect["ReleaseDate"]
                     assert entry.description == expect["Description"]
                     count = 0
                     for item in entry.downloadable_archives:
                         count += 1
                         assert item in expect["DownloadableArchives"]
                     assert count == len(expect["DownloadableArchives"])
-                    count = 0
-                    for item in entry.auto_dependon:
-                        count += 1
-                        assert item in expect["AutoDependOn"]
-                    assert count == len(expect["AutoDependOn"])
-                    for item in entry.dependencies:
-                        assert item in [expect["Dependencies"]]
-
-
-@pytest.mark.parametrize(
-    "target,base,in_file,tool_file,expect",
-    [
-        (
-            "qt.qt6.620.qt5compat.android_armv7",
-            "https://download.qt.io/online/qtsdkrepository/windows_x86/android/",
-            "windows-620-android-armv7-update.xml",
-            "windows-desktop-tools-qtcreator-updates.xml",
-            "qt.tools.qtcreator",
-        ),
-    ],
-)
-def test_parse_and_get_packages(target: str, base, in_file: str, tool_file: str, expect: str):
-    xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
-    tool = (Path(__file__).parent / "data" / tool_file).read_text("utf-8")
-    update_xml = Updates.fromstring(base, xml)
-    tool_xml = Updates.fromstring(base, tool)
-    update_xml.merge(tool_xml)
-    packages = update_xml.get_depends(target)
-    assert expect in packages
-    assert len(packages) == 5
-
-
-@pytest.mark.parametrize(
-    "target,in_file,expect_depend",
-    [
-        ("qt.qt5.5140.qtcharts.win32_mingw73", "windows-5140-update.xml", "qt.tools.win32_mingw730"),
-    ],
-)
-def test_get_module_to_package(target: str, in_file: str, expect_depend: str):
-    xml = (Path(__file__).parent / "data" / in_file).read_text("utf-8")
-    base = ""
-    update_xml = Updates.fromstring(base, xml)
-    module = target.split(".")[-2]
-    #
-    packages = update_xml.get_depends(target)
-    module_to_package = ModuleToPackage({module: packages})
-    assert module_to_package.has_package(target)
-    assert module_to_package.has_package(expect_depend)
 
 
 @pytest.mark.parametrize(
@@ -881,3 +833,196 @@ def test_android_extension_arch_for_desktop_host(monkeypatch):
     monkeypatch.setattr(QtArchives, "_get_archives", lambda self: None)
     archives = QtArchives("linux", "android", "6.10.0", "android_arm64_v8a", Settings.baseurl)
     assert archives._compute_extension_arch("all_os") == "qt6_6100_arm64_v8a"
+
+
+def _package(name: str, *archives: str) -> str:
+    return (
+        f"<PackageUpdate><Name>{name}</Name><Version>6.12.1-0</Version><Description>Test package</Description>"
+        f"<DownloadableArchives>{', '.join(archives)}</DownloadableArchives></PackageUpdate>"
+    )
+
+
+def _updates(*packages: str) -> str:
+    return "<Updates>" + "".join(packages) + "</Updates>"
+
+
+def _listing(*folders: str) -> str:
+    return "".join(f'<a href="{folder}/">{folder}/</a>' for folder in folders)
+
+
+class _FakeServer:
+    """Qt's server, holding the Updates.xml files and folder listings in `files`, which records what is read."""
+
+    def __init__(self, monkeypatch, files: Dict[str, str]):
+        from aqt.metadata import MetadataFactory, QtRepoProperty
+
+        self.files = files
+        self.read: List[str] = []
+        monkeypatch.setattr(QtRepoProperty, "known_extensions", lambda version: {})
+        monkeypatch.setattr(
+            QtArchives, "_download_update_xml", lambda archives, url, silent=False: self.download(url, silent)
+        )
+        monkeypatch.setattr(MetadataFactory, "fetch_http", lambda factory, url, *args: self.fetch(url))
+
+    def fetch(self, url: str) -> str:
+        self.read.append(url)
+        if url not in self.files:
+            raise ArchiveDownloadError(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
+        return self.files[url]
+
+    def download(self, url: str, silent: bool):
+        try:
+            return self.fetch(url)
+        except ArchiveDownloadError:
+            if silent:
+                return None
+            raise
+
+
+def _record_warnings(monkeypatch) -> List[str]:
+    warnings: List[str] = []
+    monkeypatch.setattr(logging.getLogger("aqt.archives"), "warning", lambda message, *args: warnings.append(message))
+    return warnings
+
+
+def _android_6121_server(monkeypatch, digits: str = "6121") -> _FakeServer:
+    """Qt 6.12.1 for Android x86 and x86_64, which keep qtlocation and qt3d in repositories beside the main one."""
+    root = f"online/qtsdkrepository/all_os/android/qt6_{digits}"
+    files = {
+        f"{root}/": _listing(*[f"qt6_{digits}_{abi}{m}" for abi in ("x86", "x86_64") for m in ("", "_qt3d", "_qtlocation")])
+    }
+    for abi in ("x86", "x86_64"):
+        arch = f"android_{abi}"
+        files[f"{root}/qt6_{digits}_{abi}/Updates.xml"] = _updates(
+            _package(f"qt.qt6.{digits}.{arch}", "qtbase-1.7z", "qtsvg-1.7z"),
+            _package(f"qt.qt6.{digits}.addons.qtpositioning.{arch}", "qtpositioning-1.7z"),
+        )
+        for module in ("qt3d", "qtlocation"):
+            files[f"{root}/qt6_{digits}_{abi}_{module}/Updates.xml"] = _updates(
+                _package(f"qt.qt6.{digits}.addons.{module}.{arch}", f"{module}-1.7z")
+            )
+    return _FakeServer(monkeypatch, files)
+
+
+@pytest.mark.parametrize(
+    "modules, all_extra, expected_modules, expected_repos",
+    [
+        (["qtpositioning"], False, {"", "qtpositioning"}, []),
+        (["qt3d"], False, {"", "qt3d"}, ["qt3d"]),
+        (["qtlocation", "qt3d"], False, {"", "qt3d", "qtlocation"}, ["qt3d", "qtlocation"]),
+        (["all"], True, {"", "qt3d", "qtlocation", "qtpositioning"}, ["qt3d", "qtlocation"]),
+    ],
+)
+def test_install_modules_in_split_repositories(monkeypatch, modules, all_extra, expected_modules, expected_repos):
+    server = _android_6121_server(monkeypatch)
+    archives = QtArchives(
+        "all_os", "android", "6.12.1", "android_x86", Settings.baseurl, modules=modules, all_extra=all_extra
+    ).get_packages()
+    assert {package.module for package in archives} == expected_modules
+    root = "online/qtsdkrepository/all_os/android/qt6_6121"
+    for package in archives:
+        repo = f"qt6_6121_x86_{package.module}" if package.module in ("qt3d", "qtlocation") else "qt6_6121_x86"
+        assert package.archive_path.startswith(f"{root}/{repo}/qt.qt6.6121.")
+    # The folder is listed only when a module is not in the main repository, and only the repository
+    # of the module asked for is read, never one of x86_64, whose names start like those of x86
+    assert (f"{root}/" in server.read) == bool(expected_repos)
+    assert [url for url in server.read if "_q" in url] == [f"{root}/qt6_6121_x86_{m}/Updates.xml" for m in expected_repos]
+
+
+def test_install_a_module_in_no_repository(monkeypatch):
+    server = _android_6121_server(monkeypatch)
+    with pytest.raises(NoPackageFound, match="nosuch"):
+        QtArchives("all_os", "android", "6.12.1", "android_x86", Settings.baseurl, modules=["qt3d", "nosuch"])
+    assert sum(url.endswith("/Updates.xml") for url in server.read) == 3
+
+
+def test_install_split_modules_of_an_older_qt(monkeypatch):
+    # Qt 6.12.0 keeps every module in its main repository, so its folder is never listed
+    server = _android_6121_server(monkeypatch, digits="6120")
+    with pytest.raises(NoPackageFound, match="qt3d"):
+        QtArchives("all_os", "android", "6.12.0", "android_x86", Settings.baseurl, modules=["qt3d"])
+    assert not any(url.endswith("/") for url in server.read)
+
+
+def test_install_modules_when_split_repositories_cannot_be_listed(monkeypatch):
+    server = _android_6121_server(monkeypatch)
+    warnings = _record_warnings(monkeypatch)
+    del server.files["online/qtsdkrepository/all_os/android/qt6_6121/"]
+    archives = QtArchives("all_os", "android", "6.12.1", "android_x86", Settings.baseurl, modules=["all"], all_extra=True)
+    assert {package.module for package in archives.get_packages()} == {"", "qtpositioning"}
+    assert len(warnings) == 1 and "cannot be listed" in warnings[0]
+    with pytest.raises(NoPackageFound, match="qt3d"):
+        QtArchives("all_os", "android", "6.12.1", "android_x86", Settings.baseurl, modules=["qt3d"])
+
+
+def _sources_6121_server(monkeypatch) -> _FakeServer:
+    from aqt.metadata import QtRepoProperty
+
+    repo = f"qt6_6121_{QtRepoProperty.sde_ext(Version('6.12.1'))}"
+    root = "online/qtsdkrepository/all_os/qt"
+    files = {
+        f"{root}/": _listing("qt6_6120_unix_line_endings_src", repo, f"{repo}_qt3d", f"{repo}_qtlocation"),
+        f"{root}/{repo}/Updates.xml": _updates(
+            _package("qt.qt6.6121.src", "qtbase-everywhere-src-6.12.1.tar.xz", "qtsvg-everywhere-src-6.12.1.tar.xz"),
+            _package("qt.qt6.6121.doc", "qtcore-documentation.tar.xz"),
+            _package("qt.qt6.6121.examples", "qtbase-examples-6.12.1.7z"),
+        ),
+    }
+    for module in ("qt3d", "qtlocation"):
+        files[f"{root}/{repo}_{module}/Updates.xml"] = _updates(
+            _package(f"qt.qt6.6121.src.{module}", f"{module}-everywhere-src-6.12.1.tar.xz"),
+            _package(f"qt.qt6.6121.doc.{module}", f"{module}-documentation.tar.xz"),
+            _package(f"qt.qt6.6121.examples.{module}", f"{module}-examples-6.12.1.7z"),
+        )
+    return _FakeServer(monkeypatch, files)
+
+
+@pytest.mark.parametrize(
+    "subarchives, expected",
+    [
+        (None, {"qtbase", "qtsvg", "qt3d", "qtlocation"}),
+        (["qtbase", "qtlocation"], {"qtbase", "qtlocation"}),
+    ],
+)
+def test_install_src_takes_the_sources_of_split_modules(monkeypatch, subarchives, expected):
+    _sources_6121_server(monkeypatch)
+    archives = SrcDocExamplesArchives("src", "all_os", "qt", "6.12.1", Settings.baseurl, subarchives=subarchives)
+    assert {package.name for package in archives.get_packages()} == expected
+
+
+@pytest.mark.parametrize("flavor", ["doc", "examples"])
+@pytest.mark.parametrize(
+    "modules, expected_modules, reads_split",
+    [([], {""}, False), (["qtlocation"], {"", "qtlocation"}, True), (["all"], {"", "qt3d", "qtlocation"}, True)],
+)
+def test_install_doc_examples_of_split_modules(monkeypatch, flavor, modules, expected_modules, reads_split):
+    server = _sources_6121_server(monkeypatch)
+    archives = SrcDocExamplesArchives(
+        flavor, "all_os", "qt", "6.12.1", Settings.baseurl, modules=modules, all_extra="all" in modules
+    )
+    assert {package.module for package in archives.get_packages()} == expected_modules
+    assert ("online/qtsdkrepository/all_os/qt/" in server.read) == reads_split
+
+
+@pytest.mark.parametrize(
+    "subarchives, warning",
+    [
+        (["qtbase", "qtsvg"], None),
+        (["qtbase", "icu"], "has no archive named icu, so --archives skips it."),
+        (["icu", "qtbase", "nosuch", "icu"], "has no archive named icu, nosuch, so --archives skips them."),
+        # install-qt adds the names of --modules to --archives
+        (["qtbase", "qtpositioning"], None),
+    ],
+)
+def test_install_qt_warns_about_unknown_archives(monkeypatch, subarchives, warning):
+    _android_6121_server(monkeypatch)
+    warnings = _record_warnings(monkeypatch)
+    modules = ["qtpositioning"] if "qtpositioning" in subarchives else []
+    archives = QtArchives(
+        "all_os", "android", "6.12.1", "android_x86", Settings.baseurl, subarchives=subarchives, modules=modules
+    )
+    assert {package.name for package in archives.get_packages()} == set(subarchives) & {"qtbase", "qtsvg", "qtpositioning"}
+    if warning is None:
+        assert warnings == []
+    else:
+        assert warnings == [f"Qt 6.12.1 for all_os android android_x86 {warning}"]
