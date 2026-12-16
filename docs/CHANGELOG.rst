@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v4.6.0`_ (16, Dec. 2026)
+=========================
+
 Added
 -----
 - ``install-qt``, ``install-src``, ``install-doc``, ``install-example`` and ``list-*`` see the
@@ -766,7 +769,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.5.2...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.6.0...HEAD
+.. _v4.6.0: https://github.com/omergoktas/aqtinstall/compare/v4.5.2...v4.6.0
 .. _v4.5.2: https://github.com/omergoktas/aqtinstall/compare/v4.5.1...v4.5.2
 .. _v4.5.1: https://github.com/omergoktas/aqtinstall/compare/v4.5.0...v4.5.1
 .. _v4.5.0: https://github.com/omergoktas/aqtinstall/compare/v4.4.3...v4.5.0
