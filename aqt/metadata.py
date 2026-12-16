@@ -720,7 +720,7 @@ class QtRepoProperty:
     def has_split_module_repos(version: Version) -> bool:
         """Tells whether Qt's server may keep some modules of `version` in repositories of their own
         beside the main one, as it keeps qt6_6121_qtlocation beside qt6_6121 since Qt 6.12.1."""
-        return version >= Version("6.12.1")
+        return bool(version >= Version("6.12.1"))
 
     @staticmethod
     def split_module_repos(folders: Iterable[str], main_repo: str) -> Dict[str, str]:

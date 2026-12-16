@@ -439,8 +439,11 @@ def _put_in_place(part: Path, out: Path, hash_algo: str, exp: Optional[bytes]) -
             os.replace(part, out)
             return
         except PermissionError:
-            if exp is not None and file_has_hash(out, hash_algo, exp):
-                return
+            try:
+                if exp is not None and file_has_hash(out, hash_algo, exp):
+                    return
+            except PermissionError:
+                pass  # The scanner holds the file there too
             if wait is None:
                 raise
             # A virus scanner may hold a file it just saw written for a moment
@@ -527,7 +530,7 @@ class _RangeRefused(ArchiveConnectionError):
 
 def _seconds_before_attempt(failures: int) -> float:
     """The seconds a connection waits before it asks a server again after `failures` failures in a row."""
-    return min(SECONDS_BEFORE_ANOTHER_ATTEMPT * 2 ** (failures - 1), SECONDS_OF_SILENCE_AT_MOST)
+    return min(SECONDS_BEFORE_ANOTHER_ATTEMPT * 2.0 ** (failures - 1), SECONDS_OF_SILENCE_AT_MOST)
 
 
 class ServerFacts(NamedTuple):
