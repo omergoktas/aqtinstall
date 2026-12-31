@@ -13,6 +13,62 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+Added
+-----
+- ``uninstall-doc`` command, which removes the documentation of a Qt version that aqt installed, or
+  only that of some modules, Qt's own such as ``qtcore`` and add-ons alike
+- ``uninstall-qt --modules`` also takes the parts of Qt itself, such as ``qtsvg``; with the last of
+  them the whole Qt goes
+
+Changed
+-------
+- Only a 404 or 410 from Qt's own server means that a Qt version, a tool or an extension does not
+  exist, or from any server where ``INSECURE_NOT_FOR_PRODUCTION_ignore_hash`` is on. Any other
+  failure is named with the server's address and its answer, and ends the command, also
+  ``--modules all`` and the listings, which left extensions out without a word before
+- An unknown name in ``--archives`` ends every ``install-*`` command before anything is downloaded,
+  with the names there are, where ``install-qt`` only warned before
+- When a server fails, the next one is asked at once, and the last one again as often as
+  ``max_retries_on_connection_error`` says. The ``fallbacks`` are asked in the order of the list
+  instead of one of them at random. A server that answers with an error is passed over for that file,
+  one that cannot be reached for the rest of the run, and both are printed
+- The fastest mirror of the test serves the download, however long it takes to answer
+- A server may stay silent as long as ``response_timeout`` or ``--timeout`` says, no longer 4 seconds
+  at most, and ``--timeout`` counts for the downloads too
+- A checksum is asked for ``max_retries_to_retrieve_hash`` times in all, with no other limit
+- One run of aqt at a time works in an output directory and in an ``--archive-dest`` folder. A second
+  one waits for the first and says so. The lock is on the files ``.aqtinstall/lock`` and
+  ``.aqt.lock``, which stay there
+- The record of an archive says that it is unfinished from before its first file is unpacked until
+  its last one is, and the same for a removal. What a stopped run left unfinished is cleared away by
+  the next run in that directory, and after Ctrl+C or an error by the same run
+- ``install-qt`` and ``list-installed`` look for every file an archive brought instead of three of
+  them, and an archive that misses one is installed again
+- An unfinished download is called ``<archive>.<number>.aqt.part``, and only such files are deleted
+  from an ``--archive-dest`` folder
+- Without ``--archive-dest``, the archives go to a temporary folder in ``.aqtinstall`` instead of the
+  system's, so the next run also clears away what a killed one had downloaded
+- Patching writes each file in one step, so a stopped run leaves no file half written, and leaves a
+  file alone that needs no change
+- An install that finds everything in place ends well in a folder that cannot be written to
+
+Removed
+-------
+- The ``max_connections`` setting: a download has as many connections as ``connections`` says
+- Two fallback mirrors that are gone, ``qt-mirror.dannhauer.de`` and ``mirrors.ukfast.co.uk``
+
+Fixed
+-----
+- An install that was killed while it unpacked could leave links that every later run stopped at, with
+  a ``FileExistsError``
+- An install no longer waits forever when the system ends one of its processes, such as when memory
+  runs out; it stops and says so
+- The worker processes end with the main one, however that ends
+- Ctrl+C ends every command with a plain message instead of a traceback
+- ``connections: 0`` no longer makes an install wait forever; it counts as ``1``
+- A server that redirects to a path without its own name is followed there, and one that redirects
+  forever or to nowhere, or sends what cannot be unpacked, is named instead of ending in a traceback
+
 `v4.6.0`_ (16, Dec. 2026)
 =========================
 

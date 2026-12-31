@@ -19,6 +19,7 @@
 # COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+import errno
 from typing import Any, List, Optional
 
 DOCS_CONFIG = "https://aqtinstall.readthedocs.io/en/stable/configuration.html#configuration"
@@ -52,7 +53,12 @@ class ArchiveDownloadError(AqtException):
 
 
 class FileNotOnServer(ArchiveDownloadError):
-    """The server that was asked for a file answered that it has no such file, which asking again does not change."""
+    """
+    Qt's own server answered that it has no such file, with 404 or 410, so the file does not exist.
+
+    Nothing else says so: a mirror may lack a file for now, and a server may fail. Those are an
+    ArchiveConnectionError, which names the server and its answer.
+    """
 
 
 class ArchiveChecksumError(ArchiveDownloadError):
@@ -75,6 +81,10 @@ class ChecksumDownloadFailure(ArchiveDownloadError):
         super(ChecksumDownloadFailure, self).__init__(
             *args, suggested_action=suggested_action, should_show_help=True, **kwargs
         )
+
+
+class ChecksumNotOnServer(ChecksumDownloadFailure, FileNotOnServer):
+    """Qt's own server has no checksum for the file, as for a file that does not exist."""
 
 
 class MissingChecksumError(AqtException):
@@ -102,7 +112,7 @@ class MissingChecksumError(AqtException):
 
 
 class ArchiveConnectionError(AqtException):
-    pass
+    """A server could not be reached, or did not deliver the file, so another one may."""
 
 
 class ArchiveListError(AqtException):
@@ -135,6 +145,14 @@ class UpdaterError(AqtException):
 
 class OutOfMemory(AqtException):
     pass
+
+
+class WorkerDied(AqtException):
+    pass
+
+
+# How a system says that a disk, or the user's share of it, is full
+DISK_IS_FULL = (errno.ENOSPC, errno.EDQUOT)
 
 
 class OutOfDiskSpace(AqtException):

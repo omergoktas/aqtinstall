@@ -12,35 +12,13 @@ import pytest
 from aqt.archives import QtCreatorArchives
 from aqt.exceptions import (
     ArchiveConnectionError,
-    ArchiveDownloadError,
     ArchiveListError,
     CliInputError,
+    FileNotOnServer,
 )
 from aqt.helper import Settings
 from aqt.installer import Cli
 from aqt.metadata import Version
-
-
-class _MockMultiprocessingContext:
-    def __init__(self, *args):
-        pass
-
-    class Pool:
-        def __init__(self, *args):
-            pass
-
-        def starmap(self, func: Callable, func_args: List[Tuple], *args):
-            for set_of_args in func_args:
-                func(*set_of_args)
-
-        def close(self):
-            pass
-
-        def join(self):
-            pass
-
-        def terminate(self):
-            pass
 
 
 class _MockMultiprocessingManager:
@@ -61,6 +39,19 @@ class _MockMultiprocessingManager:
 
         def get(self, *args):
             return None
+
+
+class _MockWorkers:
+    def __enter__(self):
+        self.manager = _MockMultiprocessingManager()
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def run(self, work: Callable, tasks: List[Tuple], count: int):
+        for arguments in tasks:
+            work(*arguments)
 
 
 @pytest.fixture(autouse=True)
@@ -119,7 +110,7 @@ def test_qtcreator_archives_fallback_to_archive(monkeypatch):
     def mock_get_url(url, timeout):
         seen.append(url)
         if "/official_releases/qtcreator/" in url:
-            raise ArchiveDownloadError("404 Not Found")
+            raise FileNotOnServer("404 Not Found")
         return _listing_html("qtcreator-signed.7z", "qtcreator.7z")
 
     monkeypatch.setattr("aqt.archives.getUrl", mock_get_url)
@@ -137,7 +128,7 @@ def test_qtcreator_archives_fallback_to_archive(monkeypatch):
 def test_qtcreator_archives_missing_everywhere(monkeypatch):
     monkeypatch.setattr(
         "aqt.archives.getUrl",
-        lambda url, timeout: (_ for _ in ()).throw(ArchiveDownloadError("404 Not Found")),
+        lambda url, timeout: (_ for _ in ()).throw(FileNotOnServer("404 Not Found")),
     )
     with pytest.raises(ArchiveListError, match="Failed to locate Qt Creator 99.0.0"):
         QtCreatorArchives("mac", "99.0.0", "https://example.com")
@@ -223,8 +214,7 @@ def test_cli_install_qtcreator_end_to_end(monkeypatch, tmp_path: Path):
     archive_bytes = archive_bytes_path.read_bytes()
     archive_hash = hashlib.sha256(archive_bytes).digest()
 
-    monkeypatch.setattr("aqt.installer.multiprocessing.get_context", _MockMultiprocessingContext)
-    monkeypatch.setattr("aqt.installer.multiprocessing.Manager", _MockMultiprocessingManager)
+    monkeypatch.setattr("aqt.installer.Workers", _MockWorkers)
     monkeypatch.setattr(
         "aqt.archives.getUrl",
         lambda url, timeout: _listing_html("qtcreator.7z"),

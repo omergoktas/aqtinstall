@@ -1,3 +1,4 @@
+import errno
 import logging
 import os
 import re
@@ -25,7 +26,7 @@ def setup_settings():
         (
             TargetConfig("5.15.2", "winrt", "win64_msvc2019_winrt_x86", "windows"),
             re.compile(
-                r"Updater caused an IO error: .*No such file or directory: "
+                r"Updater caused an IO error: .*(?:No such file or directory|WinError 3)"
                 # '.*' wildcard used to match path separators on windows/*nix
                 r".*5\.15\.2.*winrt_x86_msvc2019.*bin.*qt.conf.*"
             ),
@@ -33,7 +34,7 @@ def setup_settings():
         (
             TargetConfig("5.15.2", "desktop", "win64_msvc2019_64", "windows"),
             re.compile(
-                r"Updater caused an IO error: .*No such file or directory: "
+                r"Updater caused an IO error: .*(?:No such file or directory|WinError 3)"
                 # '.*' wildcard used to match path separators on windows/*nix
                 r".*5\.15\.2.*msvc2019_64.*bin.*qt.conf.*"
             ),
@@ -169,20 +170,20 @@ def test_make_qtconf_writes_bin_and_libexec_with_conditional_docs_and_examples(t
     assert (prefix / "libexec" / "qt.conf").read_text("UTF-8") == expected
 
     (tmp_path / "Docs" / "Qt-6.12.1").mkdir(parents=True)
-    Updater.update_doc_example_paths(tmp_path, Version("6.12.1"))
+    Updater.update_doc_example_paths(tmp_path, "6.12.1")
     expected_with_docs = "[Paths]\nPrefix=..\nDocumentation=../../Docs/Qt-6.12.1\n"
     assert (prefix / "bin" / "qt.conf").read_text("UTF-8") == expected_with_docs
     assert (prefix / "libexec" / "qt.conf").read_text("UTF-8") == expected_with_docs
 
     (tmp_path / "Examples" / "Qt-6.12.1").mkdir(parents=True)
-    Updater.update_doc_example_paths(tmp_path, Version("6.12.1"))
+    Updater.update_doc_example_paths(tmp_path, "6.12.1")
     expected_both = "[Paths]\nPrefix=..\nExamples=../../Examples/Qt-6.12.1\nDocumentation=../../Docs/Qt-6.12.1\n"
     assert (prefix / "bin" / "qt.conf").read_text("UTF-8") == expected_both
     assert (prefix / "libexec" / "qt.conf").read_text("UTF-8") == expected_both
 
     # Removing Docs reverts qt.conf back cleanly.
     (tmp_path / "Docs" / "Qt-6.12.1").rmdir()
-    Updater.update_doc_example_paths(tmp_path, Version("6.12.1"))
+    Updater.update_doc_example_paths(tmp_path, "6.12.1")
     expected_examples_only = "[Paths]\nPrefix=..\nExamples=../../Examples/Qt-6.12.1\n"
     assert (prefix / "bin" / "qt.conf").read_text("UTF-8") == expected_examples_only
     assert (prefix / "libexec" / "qt.conf").read_text("UTF-8") == expected_examples_only
@@ -475,3 +476,30 @@ def test_patching_keeps_each_files_line_endings(tmp_path, ending):
     assert f"HostSpec=linux-g++{ending}".encode() in patched
     assert patched.count(b"\n") == patched.count(ending.encode())
     assert qconfig.read_bytes() == f"QT_EDITION = OpenSource{ending}QT_LICHECK ={ending}".encode()
+
+
+def test_a_file_the_updater_writes_is_the_old_one_or_the_new_one(monkeypatch, tmp_path):
+    script = tmp_path / "6.12.1" / "macos" / "bin" / "qmake"
+    script.parent.mkdir(parents=True)
+    script.write_bytes(b"old\r\n" * 3)
+    script.chmod(0o755)
+    updater = Updater(tmp_path / "6.12.1" / "macos", logging.getLogger(__name__))
+
+    def fails_with(error):
+        def replace_file(*args):
+            raise error
+
+        return replace_file
+
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr("aqt.updater.replace_file", fails_with(KeyboardInterrupt()))
+        updater._patch_textfile(script, "old", "new")
+    assert script.read_bytes() == b"old\r\n" * 3
+    # A Qt on another disk than the output folder is written in place
+    with monkeypatch.context() as patched:
+        patched.setattr("aqt.updater.replace_file", fails_with(OSError(errno.EXDEV, "Cross-device link")))
+        updater._patch_textfile(script, "old", "older")
+    updater._patch_textfile(script, "older", "new")
+    assert script.read_bytes() == b"new\r\n" * 3
+    assert sys.platform == "win32" or script.stat().st_mode & 0o777 == 0o755
+    assert list((tmp_path / ".aqtinstall").iterdir()) == []

@@ -19,10 +19,13 @@ from aqt.archives import (
     Updates,
 )
 from aqt.exceptions import (
+    ArchiveConnectionError,
     ArchiveDownloadError,
     ArchiveListError,
     ChecksumDownloadFailure,
+    ChecksumNotOnServer,
     CliInputError,
+    FileNotOnServer,
     MissingChecksumError,
     NoPackageFound,
 )
@@ -704,13 +707,12 @@ def test_install_unversioned_extension(monkeypatch, threshold, qualified):
 @pytest.mark.parametrize("missing", ["index", "versions", "architecture"])
 @pytest.mark.parametrize("qualified", [False, True])
 def test_missing_extension_version(monkeypatch, missing, qualified):
-    from aqt.exceptions import ArchiveDownloadError
     from aqt.metadata import MetadataFactory
 
     def fetch_versions(*args):
         assert not qualified, "Explicit versions do not require directory discovery"
         if missing == "index":
-            raise ArchiveDownloadError("Missing directory listing")
+            raise FileNotOnServer("Missing directory listing")
         return {} if missing == "versions" else {Version("6.140.0"): "61400"}
 
     def download(self, url, silent=False):
@@ -733,11 +735,11 @@ def test_missing_extension_version(monkeypatch, missing, qualified):
 
 
 def _no_checksum(*args, **kwargs):
-    raise ChecksumDownloadFailure("Failed to download checksum")
+    raise ChecksumNotOnServer("Failed to download checksum")
 
 
 def _no_file(url, *args, **kwargs):
-    raise ArchiveDownloadError(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
+    raise FileNotOnServer(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
 
 
 @pytest.fixture()
@@ -810,8 +812,8 @@ def test_doc_archives_unknown_archive_raises(monkeypatch):
     )
     with pytest.raises(CliInputError) as error:
         make_doc_archives(["tqtc", "bogus_doc"], [], True)
-    assert str(error.value) == "The documentation of Qt 5.15.2 has no archive named bogus_doc."
-    assert error.value.suggested_action == ["Please use 'aqt list-doc mac 5.15.2' to show its archives."]
+    assert str(error.value).startswith("The documentation of Qt 5.15.2 has no archive named bogus_doc. Its archives are: ")
+    assert "tqtc" in str(error.value)
 
 
 def test_doc_archives_all_modules_records_module_name(monkeypatch):
@@ -867,7 +869,7 @@ class _FakeServer:
     def fetch(self, url: str) -> str:
         self.read.append(url)
         if url not in self.files:
-            raise ArchiveDownloadError(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
+            raise FileNotOnServer(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
         return self.files[url]
 
     def download(self, url: str, silent: bool):
@@ -950,7 +952,7 @@ def test_install_modules_when_split_repositories_cannot_be_listed(monkeypatch):
     del server.files["online/qtsdkrepository/all_os/android/qt6_6121/"]
     archives = QtArchives("all_os", "android", "6.12.1", "android_x86", Settings.baseurl, modules=["all"], all_extra=True)
     assert {package.module for package in archives.get_packages()} == {"", "qtpositioning"}
-    assert len(warnings) == 1 and "cannot be listed" in warnings[0]
+    assert len(warnings) == 1 and "there is no such folder" in warnings[0]
     with pytest.raises(NoPackageFound, match="qt3d"):
         QtArchives("all_os", "android", "6.12.1", "android_x86", Settings.baseurl, modules=["qt3d"])
 
@@ -1005,24 +1007,52 @@ def test_install_doc_examples_of_split_modules(monkeypatch, flavor, modules, exp
 
 
 @pytest.mark.parametrize(
-    "subarchives, warning",
+    "subarchives, unknown",
     [
         (["qtbase", "qtsvg"], None),
-        (["qtbase", "icu"], "has no archive named icu, so --archives skips it."),
-        (["icu", "qtbase", "nosuch", "icu"], "has no archive named icu, nosuch, so --archives skips them."),
+        (["qtbase", "icu"], "icu"),
+        (["icu", "qtbase", "nosuch", "icu"], "icu, nosuch"),
         # install-qt adds the names of --modules to --archives
         (["qtbase", "qtpositioning"], None),
     ],
 )
-def test_install_qt_warns_about_unknown_archives(monkeypatch, subarchives, warning):
+def test_install_qt_stops_at_unknown_archives(monkeypatch, subarchives, unknown):
     _android_6121_server(monkeypatch)
-    warnings = _record_warnings(monkeypatch)
     modules = ["qtpositioning"] if "qtpositioning" in subarchives else []
-    archives = QtArchives(
-        "all_os", "android", "6.12.1", "android_x86", Settings.baseurl, subarchives=subarchives, modules=modules
-    )
-    assert {package.name for package in archives.get_packages()} == set(subarchives) & {"qtbase", "qtsvg", "qtpositioning"}
-    if warning is None:
-        assert warnings == []
+    args = ("all_os", "android", "6.12.1", "android_x86", Settings.baseurl)
+    if unknown is None:
+        archives = QtArchives(*args, subarchives=subarchives, modules=modules)
+        assert {package.name for package in archives.get_packages()} == set(subarchives)
     else:
-        assert warnings == [f"Qt 6.12.1 for all_os android android_x86 {warning}"]
+        with pytest.raises(CliInputError) as error:
+            QtArchives(*args, subarchives=subarchives, modules=modules)
+        assert f"Qt 6.12.1 for all_os android android_x86 has no archive named {unknown}." in str(error.value)
+        assert "Its archives are: qtbase, " in str(error.value) and "qtsvg" in str(error.value)
+
+
+@pytest.mark.parametrize("modules, all_extra", [(["all"], True), (["qtwebengine"], False)])
+def test_a_server_that_fails_does_not_pass_for_a_missing_extension(monkeypatch, modules, all_extra):
+    def fail_for_extensions(path, *args, **kwargs):
+        if "/extensions/" in path:
+            raise ChecksumDownloadFailure(f"{path}\nServer response code: 503")
+        return "a checksum"
+
+    def get(url, *args, **kwargs):
+        if "/extensions/" in url:
+            raise ArchiveConnectionError(f"{url}\nServer response code: 503")
+        return "<Updates/>"
+
+    monkeypatch.setattr("aqt.archives.get_hash", fail_for_extensions)
+    monkeypatch.setattr("aqt.archives.getUrl", get)
+    monkeypatch.setattr("aqt.metadata.getUrl", get)
+    with pytest.raises((ArchiveConnectionError, ChecksumDownloadFailure), match="503"):
+        QtArchives("linux", "desktop", "6.8.3", "linux_gcc_64", Settings.baseurl, modules=modules, all_extra=all_extra)
+
+
+def test_a_server_that_fails_does_not_pass_for_a_missing_qt(monkeypatch):
+    def fail(path, *args, **kwargs):
+        raise ChecksumDownloadFailure(f"https://download.qt.io/{path}\nServer response code: 503")
+
+    monkeypatch.setattr("aqt.archives.get_hash", fail)
+    with pytest.raises(ChecksumDownloadFailure, match="Server response code: 503"):
+        QtArchives("linux", "desktop", "6.8.3", "linux_gcc_64", Settings.baseurl)

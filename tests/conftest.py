@@ -2,7 +2,8 @@ from pytest_socket import disable_socket
 
 
 def pytest_runtest_setup():
-    disable_socket()
+    # The processes of an install talk to each other over Unix sockets
+    disable_socket(allow_unix_socket=True)
 
 
 def pytest_configure(config):

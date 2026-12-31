@@ -31,7 +31,6 @@ A file is like as follows:
     max_retries_on_checksum_error: 5
     max_retries_to_retrieve_hash: 5
     connections: 8
-    max_connections: 32
     max_mirrors_tested: 8
     hash_algorithm: sha256
     INSECURE_NOT_FOR_PRODUCTION_ignore_hash: False
@@ -61,7 +60,7 @@ The ``[aqt]`` section configures basic behavior.
 
 concurrency:
     ``concurrency`` is a setting how many archives are worked on at once: each is
-    downloaded, within ``max_connections``, and then unpacked.
+    downloaded, within ``connections``, and then unpacked.
     It should be a integer value.
 
 baseurl:
@@ -105,23 +104,24 @@ min_module_size:
 The ``[requests]`` section controls the way that ``aqt`` makes network requests.
 
 connection_timeout:
-    ``connection_timeout`` is a timeout in second for connection.
-    It is passed to ``requests`` library.
+    How many seconds ``aqt`` waits for a server to take a connection. ``--timeout``
+    takes its place for one run.
 
 response_timeout:
-    ``response_timeout`` is a timeout in second how much time waiting for response.
-    It is passed to ``requests`` library.
+    How many seconds a server may send nothing, before its answer or in the middle
+    of a file, until ``aqt`` goes on with the next server. ``--timeout`` takes its
+    place for one run.
 
 max_retries:
     Deprecated; please do not use this setting. It has been replaced by the
 
 max_retries_on_connection_error:
-    ``max_retries_on_connection_error`` is an integer that controls how many times
-    ``aqt`` will try to reconnect to the server in the case of a connection error.
+    When a server fails, ``aqt`` asks the next one at once. Only where there is no
+    next one does it ask the same one again, this many times.
 
 retry_backoff:
-    ``retry_backoff`` is a floating point number that controls how long ``aqt``
-    will sleep between failed connection attempts.
+    How many seconds ``aqt`` waits before it asks the same server again. It waits
+    twice as long each time.
     Setting this value too low will hammer the server, and may result
     in no successful connections at all.
 
@@ -138,26 +138,16 @@ connections:
     under way, or a few small ones. A server that does not hand out parts of a
     file gets one connection for each archive. Default is ``8``.
 
-max_connections:
-    An archive that downloads alone opens more connections than ``connections``
-    while it is fast enough to be worth them: one more for every 50 megabits a
-    second it delivers, up to this many. More connections only help where the
-    line and the server have bandwidth to spare, and the speed of the download
-    shows whether they have: on a slow line it stays at ``connections``. A
-    server that refuses a connection more is asked for no more than it had
-    until then, for the rest of the install. Set it to the value of
-    ``connections`` to open no more. Default is ``32``.
-
 max_mirrors_tested:
     When Qt's server sends a download on to a mirror, it also knows the other
     mirrors that hold the file. For an archive large enough that it costs
     nothing, ``aqt`` first finds the best of them: each connection fetches its
     first part of the file from a different mirror, the one the server chose
     and the next ones on its list, this many at most. The mirror with the most
-    bandwidth then serves the rest of the archive alone; of mirrors about as
-    fast as each other, the one that answers soonest. A mirror that slows down
-    well below its own earlier pace, fails, or sends nothing for a few seconds
-    is left for the next best one. What ``aqt`` learns of the mirrors holds for
+    bandwidth then serves the rest of the archive alone. A mirror that slows down
+    well below its own earlier pace, or fails, is left for the next best one: for
+    this file when it answered with an error, such as 404, and for the rest of the
+    run when it cannot be reached. What ``aqt`` learns of the mirrors holds for
     every further archive of the install, whatever its size, which then goes to
     the best mirror straight away. The finished archive is
     checked against the checksum from the ``trusted_mirrors``, as every
@@ -174,6 +164,8 @@ INSECURE_NOT_FOR_PRODUCTION_ignore_hash:
     This is either ``True`` or ``False``.
     The ``True`` setting disables hash checking when downloading files. Although
     this is not recommended, this may help when hashes are not available.
+    ``aqt`` then also takes a mirror's word that a file does not exist, since it may have
+    no way to Qt's own server.
     The ``False`` setting will enforce hash checking. This is highly recommended
     to avoid corrupted files.
 
@@ -213,8 +205,8 @@ blacklist:
     variable, which will override any value in ``settings.ini``.
 
 fallbacks:
-    It is a list of URL where is a good for access.
-    When mirror site cause an error, aqt use fallbacks when possible.
+    The mirrors that ``aqt`` asks when ``baseurl`` fails, in the order of this list,
+    until one works. The files are checked against the checksums of ``trusted_mirrors``.
     You can find a list of mirrors at: https://download.qt.io/static/mirrorlist/
 
     Alternatively, you can set ``AQT_MIRRORS_FALLBACKS`` as an environment

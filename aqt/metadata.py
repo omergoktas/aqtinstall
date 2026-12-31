@@ -29,7 +29,6 @@ import itertools
 import os
 import posixpath
 import re
-import secrets as random
 import shutil
 from abc import ABC, abstractmethod
 from functools import reduce
@@ -49,12 +48,19 @@ from aqt.exceptions import (
     ArchiveConnectionError,
     ArchiveDownloadError,
     ArchiveListError,
-    ChecksumDownloadFailure,
     CliInputError,
     EmptyMetadata,
     FileNotOnServer,
 )
-from aqt.helper import Settings, effective_package_name, get_hash, getUrl, xml_to_modules
+from aqt.helper import (
+    Settings,
+    ask_in_turn,
+    effective_package_name,
+    get_hash,
+    getUrl,
+    is_on_a_server_that_knows,
+    xml_to_modules,
+)
 
 
 class SimpleSpec(SemanticSimpleSpec):
@@ -849,7 +855,7 @@ class MetadataFactory:
             folder = self.archive_id.to_folder(version, qt_ver_str, extension)
             try:
                 modules = self._fetch_module_metadata(folder, version=version)
-            except ArchiveDownloadError as e:
+            except FileNotOnServer as e:
                 if extension == "":
                     raise
                 else:
@@ -941,26 +947,17 @@ class MetadataFactory:
     def fetch_http(self, rest_of_url: str, is_check_hash: bool = True) -> str:
         timeout = (Settings.connection_timeout, Settings.response_timeout)
         expected_hash = get_hash(rest_of_url, Settings.hash_algorithm, timeout) if is_check_hash else None
-        base_urls = self.base_url, random.choice(Settings.fallbacks)
-        is_folder_listing = rest_of_url.endswith("/")
-
-        err: BaseException = AssertionError("unraisable")
-
-        for i, base_url in enumerate(base_urls):
-            try:
-                url = posixpath.join(base_url, rest_of_url)
-                return getUrl(url=url, timeout=timeout, expected_hash=expected_hash)
-
-            except (ArchiveDownloadError, ArchiveConnectionError) as e:
-                # A folder that the server says it does not have is missing from every mirror too
-                if is_folder_listing and isinstance(e, FileNotOnServer):
-                    raise
-                err = e
-                if i < len(base_urls) - 1:
-                    getLogger("aqt.metadata").debug(
-                        f"Connection to '{base_url}' failed. Retrying with fallback '{base_urls[i + 1]}'."
-                    )
-        raise err from err
+        servers = [self.base_url]
+        if expected_hash is None and not is_on_a_server_that_knows(posixpath.join(self.base_url, "")):
+            # Only Qt's own server knows whether a folder is missing or the mirror lacks it
+            servers += Settings.trusted_mirrors
+        servers += [mirror for mirror in Settings.fallbacks if mirror not in servers]
+        text: str = ask_in_turn(
+            lambda base_url: getUrl(posixpath.join(base_url, rest_of_url), timeout=timeout, expected_hash=expected_hash),
+            servers,
+            errors=(ArchiveConnectionError, ArchiveChecksumError),
+        )
+        return text
 
     def fetch_split_module_repos(self, repo_folder: str) -> Dict[str, str]:
         """
@@ -1095,7 +1092,7 @@ class MetadataFactory:
         self, folder: str, predicate: Optional[Callable[[Element], bool]], version: Optional[Version]
     ) -> Dict[str, Dict[str, str]]:
         """Reads the repositories that Qt's server keeps beside the one at `folder` for the modules it
-        split off. A repository that cannot be listed or read is skipped with a warning."""
+        split off. One without an Updates.xml is skipped with a warning."""
         result: Dict[str, Dict[str, str]] = {}
         if version is None or not QtRepoProperty.has_split_module_repos(version):
             return result
@@ -1103,16 +1100,14 @@ class MetadataFactory:
         repo_folder = posixpath.join(self.archive_id.to_url(version), folder)
         try:
             repos = self.fetch_split_module_repos(repo_folder)
-        except (ArchiveDownloadError, ArchiveConnectionError) as e:
-            logger.warning(f"Skipping the modules Qt keeps beside '{repo_folder}': the folder cannot be listed. {e}")
+        except FileNotOnServer as e:
+            logger.warning(f"Skipping the modules Qt keeps beside '{repo_folder}': there is no such folder. {e}")
             return result
         for repo in repos.values():
             try:
                 result.update(self._fetch_repo_metadata(repo, predicate))
-            except ArchiveChecksumError:
-                raise
-            except (ArchiveDownloadError, ArchiveConnectionError) as e:
-                logger.warning(f"Skipping the modules in '{repo}': its Updates.xml cannot be read. {e}")
+            except FileNotOnServer as e:
+                logger.warning(f"Skipping the modules in '{repo}': it has no Updates.xml. {e}")
         return result
 
     def _fetch_repo_metadata(self, url: str, predicate: Optional[Callable[[Element], bool]] = None):
@@ -1148,14 +1143,14 @@ class MetadataFactory:
                         candidates.append(
                             (posixpath.join(root, version_folder, arch_folder), version_folder + ".", f"{ext}@{ext_version}")
                         )
-                except (ChecksumDownloadFailure, ArchiveDownloadError):
+                except FileNotOnServer:
                     pass
             else:
                 candidates.append((folder, "", ext))
             for url, version_segment, name in candidates:
                 try:
                     metadata = self._fetch_repo_metadata(url)
-                except (ChecksumDownloadFailure, ArchiveDownloadError):
+                except FileNotOnServer:
                     continue
                 package = f"extensions.{ext}.{qt_ver_str}.{version_segment}{arch}"
                 if package in metadata:

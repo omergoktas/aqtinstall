@@ -16,29 +16,35 @@ import requests
 from requests.models import Response
 
 from aqt import helper
-from aqt.exceptions import ArchiveChecksumError, ArchiveConnectionError, ArchiveDownloadError, ChecksumDownloadFailure
+from aqt.exceptions import (
+    ArchiveChecksumError,
+    ArchiveConnectionError,
+    ArchiveDownloadError,
+    ChecksumDownloadFailure,
+    FileNotOnServer,
+)
 from aqt.helper import Settings, get_hash, getUrl, retry_on_errors
+from aqt.lock import only_run_in
 from aqt.metadata import Version
 
 
-def test_remove_abandoned_parts_keeps_those_still_written_and_other_archives(tmp_path):
-    out = tmp_path / "qtbase.7z"
-    abandoned = tmp_path / "qtbase.7z.111-aaaaaaaaaaaa.part"
-    written = tmp_path / "qtbase.7z.222-bbbbbbbbbbbb.part"
-    other = tmp_path / "qtsvg.7z.333-cccccccccccc.part"
-    for part in (abandoned, written, other):
-        part.write_bytes(b"part")
-    long_ago = time.time() - helper.ABANDONED_PART_AGE - 60
-    os.utime(abandoned, (long_ago, long_ago))
-    os.utime(other, (long_ago, long_ago))
-    helper._remove_abandoned_parts(out)
-    assert not abandoned.exists()
-    assert written.exists() and other.exists()
+def test_clear_unfinished_downloads_takes_only_its_own_and_only_with_the_lock(tmp_path):
+    unfinished = tmp_path / "qtbase.7z.111.aqt.part"
+    others = [tmp_path / name for name in ("qtbase.7z", "film.part", "notes.aqt.part.txt")]
+    for file in (unfinished, *others):
+        file.write_bytes(b"part")
+    # Without the folder's lock, another run may be downloading there
+    helper.clear_unfinished_downloads(tmp_path)
+    assert unfinished.exists()
+    with only_run_in(tmp_path / helper.ARCHIVES_LOCK):
+        helper.clear_unfinished_downloads(tmp_path)
+    assert not unfinished.exists()
+    assert all(file.exists() for file in others)
 
 
 @pytest.mark.parametrize("refusals, expect_in_place", ((2, True), (99, False)))
-def test_put_in_place_waits_out_a_short_lock(monkeypatch, tmp_path, refusals, expect_in_place):
-    part, out = tmp_path / "qtbase.7z.1-a.part", tmp_path / "qtbase.7z"
+def test_replace_file_waits_out_a_short_lock(monkeypatch, tmp_path, refusals, expect_in_place):
+    part, out = tmp_path / "qtbase.7z.1.aqt.part", tmp_path / "qtbase.7z"
     part.write_bytes(b"archive")
     replace, calls = os.replace, []
 
@@ -51,18 +57,20 @@ def test_put_in_place_waits_out_a_short_lock(monkeypatch, tmp_path, refusals, ex
     monkeypatch.setattr("aqt.helper.os.replace", locked)
     monkeypatch.setattr("aqt.helper.time.sleep", lambda seconds: None)
     if expect_in_place:
-        helper._put_in_place(part, out, "sha256", hashlib.sha256(b"archive").digest())
+        helper.replace_file(part, out)
         assert out.read_bytes() == b"archive"
         assert len(calls) == refusals + 1
     else:
         with pytest.raises(PermissionError):
-            helper._put_in_place(part, out, "sha256", hashlib.sha256(b"archive").digest())
+            helper.replace_file(part, out)
         assert not out.exists()
 
 
 @pytest.fixture(autouse=True)
-def load_default_settings(use_defaults: bool = True):
+def load_default_settings(monkeypatch, use_defaults: bool = True):
     """For each test, first load the default settings file, unless marked otherwise"""
+    # Nothing is known of any server when a test starts
+    monkeypatch.setattr(helper, "_servers_known", {})
     if use_defaults:
         helper.Settings.load_settings()
 
@@ -383,8 +391,9 @@ def test_helper_downloadBinary_sha256(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "mock_exception, expected_err_msg",
     (
-        (requests.exceptions.ConnectionError("Connection failed!"), "Connection error: ('Connection failed!',)"),
-        (requests.exceptions.Timeout("Connection timed out!"), "Connection timeout: ('Connection timed out!',)"),
+        (requests.exceptions.ConnectionError("Connection failed!"), "ConnectionError"),
+        (requests.exceptions.Timeout("Connection timed out!"), "Timeout"),
+        (requests.exceptions.TooManyRedirects("Exceeded 30 redirects."), "TooManyRedirects"),
     ),
 )
 def test_helper_downloadBinary_connection_err(tmp_path, monkeypatch, mock_exception, expected_err_msg):
@@ -398,7 +407,9 @@ def test_helper_downloadBinary_connection_err(tmp_path, monkeypatch, mock_except
     with pytest.raises(ArchiveConnectionError) as e:
         helper.downloadBinaryFile("http://example.com/test.xml", out, "md5", expected, 60)
     assert e.type == ArchiveConnectionError
-    assert format(e.value) == expected_err_msg
+    assert format(e.value) == (
+        f"Failed to download test.xml\nhttp://example.com/test.xml cannot be reached: {expected_err_msg}"
+    )
 
 
 def test_helper_downloadBinary_wrong_checksum(tmp_path, monkeypatch):
@@ -425,6 +436,7 @@ def test_helper_downloadBinary_error_page(tmp_path, monkeypatch):
         response.status_code = 404
         response.reason = "Not Found"
         response.url = url
+        response.close = lambda: None
         response.iter_content = mocked_iter_content
         return response
 
@@ -434,7 +446,7 @@ def test_helper_downloadBinary_error_page(tmp_path, monkeypatch):
     out = tmp_path.joinpath("text.xml")
     with pytest.raises(ArchiveConnectionError) as e:
         helper.downloadBinaryFile("http://example.com/test.xml", out, "md5", expected, 60)
-    assert format(e.value) == "Failed to download test.xml from example.com\nServer response code: 404, reason: Not Found"
+    assert format(e.value) == "Failed to download test.xml\nhttp://example.com/test.xml answered 404, reason: Not Found"
     assert not out.exists()
 
 
@@ -584,7 +596,7 @@ class MirrorsWithRanges:
         monkeypatch.setattr(helper, "BYTES_PER_RANGE", 300)
         monkeypatch.setattr(helper, "BYTES_PER_TEST", 100)
         monkeypatch.setattr(helper, "RANGES_PER_JUDGEMENT", 4)
-        monkeypatch.setattr(helper, "SECONDS_BEFORE_ANOTHER_ATTEMPT", 0)
+        monkeypatch.setattr(helper.SettingsClass, "backoff_factor", 0)
         # Nothing is known of any server when a test starts
         monkeypatch.setattr(helper, "_servers_known", {})
 
@@ -620,28 +632,17 @@ def test_helper_downloadBinary_in_ranges_from_the_mirror_with_the_most_bandwidth
         "https://mirror2.example.com/pub/",
         "https://mirror3.example.com/pub/",
     }
-    assert known[helper._server_of(second)].bandwidth > 5 * known[helper._server_of(first)].bandwidth
-    assert known[helper._server_of(second)].latency > known[helper._server_of(first)].latency
-    # No connection waits longer than a few seconds for a mirror that has gone silent
-    assert set(mirrors.patience) == {(5, helper.SECONDS_OF_SILENCE_AT_MOST)}
+    assert known[helper._server_of(second)] > 5 * known[helper._server_of(first)]
+    # Every request has the time that the settings or --timeout give
+    assert set(mirrors.patience) == {(5, 30)}
 
 
 @pytest.mark.parametrize(
     "known, expected",
-    [
-        ({}, "a"),
-        ({"b": (9e6, 0.2), "c": (30e6, 0.4)}, "c"),
-        # About as fast as each other: the one that answers sooner
-        ({"a": (27.5e6, 0.05), "b": (30e6, 0.4), "c": (10e6, 0.01)}, "a"),
-        ({"a": (26e6, 0.05), "b": (30e6, 0.4), "c": (10e6, 0.01)}, "b"),
-        # A server that takes over a second to answer counts only when all do
-        ({"a": (5e6, 0.3), "b": (40e6, 1.5)}, "a"),
-        ({"a": (5e6, 1.3), "b": (40e6, 1.5)}, "b"),
-    ],
+    [({}, "a"), ({"b": 9e6, "c": 30e6}, "c"), ({"a": 27.5e6, "b": 30e6, "c": 10e6}, "b")],
 )
-def test_helper_best_server(known, expected):
-    facts = {server: helper.ServerFacts(*figures) for server, figures in known.items()}
-    assert helper._best_server(["a", "b", "c"], facts) == expected
+def test_helper_fastest_server(known, expected):
+    assert helper._fastest_server(["a", "b", "c"], known) == expected
 
 
 @plays_speeds
@@ -678,7 +679,7 @@ def test_helper_downloadBinary_goes_back_to_qts_server_when_the_best_mirror_has_
     content = os.urandom(500)
     first, second, third = MirrorsWithRanges.MIRRORS
     mirrors = MirrorsWithRanges(monkeypatch, content, without_file=[second])
-    helper._servers_known[helper._server_of(second)] = helper.ServerFacts(9e6, 0.1)
+    helper._servers_known[helper._server_of(second)] = 9e6
     out = tmp_path / "archive.7z"
     helper.downloadBinaryFile(mirrors.QT_URL, out, "sha256", hashlib.sha256(content).digest(), (5, 5))
     assert out.read_bytes() == content
@@ -715,10 +716,7 @@ def test_helper_downloadBinary_in_ranges_leaves_a_mirror_that_falls_behind(tmp_p
     assert mirrors.ranges_from(first) > mirrors.ranges_from(second)
     assert mirrors.asked[-1][0] == first
     assert mirrors.ranges_from(third) == 1
-    assert (
-        helper._servers_known[helper._server_of(second)].bandwidth
-        < helper._servers_known[helper._server_of(first)].bandwidth
-    )
+    assert helper._servers_known[helper._server_of(second)] < helper._servers_known[helper._server_of(first)]
 
 
 @plays_speeds
@@ -740,8 +738,9 @@ def test_helper_downloadBinary_in_ranges_passes_a_broken_mirror_by(tmp_path, mon
     out = tmp_path / "archive.7z"
     helper.downloadBinaryFile(mirrors.QT_URL, out, "sha256", hashlib.sha256(content).digest(), (5, 5))
     assert out.read_bytes() == content
-    # Known as failed, so that no later download asks it
-    assert helper._servers_known[helper._server_of(MirrorsWithRanges.MIRRORS[1])] == helper.ServerFacts(0.0, 0.0)
+    # It answers, so it is passed over for this file alone, and asked once
+    assert mirrors.ranges_from(mirrors.MIRRORS[1]) == 1
+    assert not helper._has_failed(mirrors.MIRRORS[1])
 
 
 def test_helper_downloadBinary_in_ranges_fails_when_no_mirror_delivers(tmp_path, monkeypatch):
@@ -751,7 +750,10 @@ def test_helper_downloadBinary_in_ranges_fails_when_no_mirror_delivers(tmp_path,
         helper.downloadBinaryFile(
             mirrors.QT_URL, tmp_path / "archive.7z", "sha256", hashlib.sha256(content).digest(), (5, 5)
         )
-    assert "none of the servers delivered it" in format(e.value)
+    message = format(e.value)
+    assert "no server delivered it" in message
+    for mirror in mirrors.MIRRORS:
+        assert f"{mirror} answered a request for a range with 503" in message
 
 
 def test_helper_downloadBinary_in_ranges_checks_the_checksum(tmp_path, monkeypatch):
@@ -793,7 +795,7 @@ def test_helper_downloadBinary_connection_breaks_in_the_middle(tmp_path, monkeyp
     # An error that lets the caller go on with a fallback server, as for one that cannot be reached
     with pytest.raises(ArchiveConnectionError) as e:
         helper.downloadBinaryFile("http://example.com/test.xml", tmp_path / "text.xml", "md5", bytes(16), 60)
-    assert format(e.value).startswith("Connection to example.com broke: Connection broken")
+    assert format(e.value).startswith("The connection to http://example.com/test.xml broke: Connection broken")
 
 
 def test_helper_downloadBinary_asks_the_next_mirrors_for_a_file_one_has_not_got(tmp_path, monkeypatch):
@@ -810,69 +812,17 @@ def test_helper_downloadBinary_gives_up_when_no_mirror_has_the_file(tmp_path, mo
     out = tmp_path / "archive.7z"
     with pytest.raises(ArchiveConnectionError) as e:
         helper.downloadBinaryFile(mirrors.QT_URL, out, "sha256", bytes(32), (5, 5))
-    assert (
-        format(e.value)
-        == "Failed to download archive.7z from mirror3.example.com\nServer response code: 404, reason: a reason"
+    assert format(e.value) == "\n".join(
+        ["Failed to download archive.7z", *(f"{mirror} answered 404, reason: a reason" for mirror in mirrors.MIRRORS)]
     )
     assert mirrors.asked_for_file == mirrors.MIRRORS
     assert not out.exists()
 
 
-@plays_speeds
-def test_helper_downloadBinary_in_ranges_opens_more_connections_while_it_is_fast(tmp_path, monkeypatch):
-    content = os.urandom(60_000)
-    mirrors = MirrorsWithRanges(monkeypatch, content, bytes_a_second={MirrorsWithRanges.MIRRORS[0]: 20_000})
-    # Whatever this download delivers counts as fast, and one connection may follow another at once
-    monkeypatch.setattr(helper, "MEGABITS_PER_EXTRA_CONNECTION", 1e-9)
-    monkeypatch.setattr(helper, "MEGABITS_BEFORE_EXTRA_CONNECTIONS", 0)
-    monkeypatch.setattr(helper, "SECONDS_BETWEEN_EXTRA_CONNECTIONS", 0)
-    out = tmp_path / "archive.7z"
-    first = mirrors.MIRRORS[0]
-    # Without leave to open more, the download stays with its eight connections
-    helper._download_in_ranges([first], out, len(content), 8, (5, 5))
-    assert out.read_bytes() == content
-    assert len(mirrors.connections[first]) == 8
-    # With it, the download goes up to the most it may have
-    mirrors.connections.clear()
-    helper._download_in_ranges([first], out, len(content), 8, (5, 5), 12)
-    assert out.read_bytes() == content
-    assert len(mirrors.connections[first]) == 12
-
-
-@plays_speeds
-def test_helper_downloadBinary_in_ranges_stays_at_its_connections_while_it_is_slow(tmp_path, monkeypatch):
-    content = os.urandom(20_000)
-    mirrors = MirrorsWithRanges(monkeypatch, content, bytes_a_second={MirrorsWithRanges.MIRRORS[0]: 20_000})
-    monkeypatch.setattr(helper, "SECONDS_BETWEEN_EXTRA_CONNECTIONS", 0)
-    out = tmp_path / "archive.7z"
-    first = mirrors.MIRRORS[0]
-    # Some hundred thousand bytes a second are far from the megabits that earn a connection more
-    helper._download_in_ranges([first], out, len(content), 8, (5, 5), 32)
-    assert out.read_bytes() == content
-    assert len(mirrors.connections[first]) == 8
-
-
-@plays_speeds
-def test_helper_downloadBinary_in_ranges_learns_how_many_connections_a_mirror_takes(tmp_path, monkeypatch):
-    content = os.urandom(60_000)
-    first = MirrorsWithRanges.MIRRORS[0]
-    mirrors = MirrorsWithRanges(monkeypatch, content, bytes_a_second={first: 20_000}, takes_connections=10)
-    monkeypatch.setattr(helper, "MEGABITS_PER_EXTRA_CONNECTION", 1e-9)
-    monkeypatch.setattr(helper, "MEGABITS_BEFORE_EXTRA_CONNECTIONS", 0)
-    monkeypatch.setattr(helper, "SECONDS_BETWEEN_EXTRA_CONNECTIONS", 0)
-    helper._servers_known[helper._server_of(first)] = helper.ServerFacts(9e6, 0.1)
-    out = tmp_path / "archive.7z"
-    helper._download_in_ranges([first], out, len(content), 8, (5, 5), 32)
-    assert out.read_bytes() == content
-    # The eleventh connection was refused: the mirror is known to take ten, and is still the one in use
-    assert len(mirrors.connections[first]) == 10
-    assert helper._servers_known[helper._server_of(first)] == helper.ServerFacts(9e6, 0.1, 10)
-    # A later download asks it for no more than that
-    mirrors.connections.clear()
-    helper._download_in_ranges([first], out, len(content), 8, (5, 5), 32)
-    assert out.read_bytes() == content
-    assert len(mirrors.connections[first]) == 10
-    assert mirrors.asked.count((first, 0, 299)) >= 1
+@pytest.mark.parametrize("named, used", [("0", 1), ("-1", 1), ("3", 3)])
+def test_a_download_has_one_connection_at_least(named, used):
+    Settings.config.set("requests", "connections", named)
+    assert Settings.connections == used
 
 
 def test_connection_budget():
@@ -1122,9 +1072,9 @@ def test_helper_getUrl_redirect_too_many(monkeypatch):
     mocked_get, mocked_session_get = mock_get_redirect(num_redirects=11)
     monkeypatch.setattr(requests, "get", mocked_get)
     monkeypatch.setattr(requests.Session, "get", mocked_session_get)
-    with pytest.raises(ArchiveDownloadError) as e:
+    with pytest.raises(ArchiveConnectionError) as e:
         getUrl("some_url", (5, 5))
-    assert e.type == ArchiveDownloadError
+    assert e.type == ArchiveConnectionError
 
 
 def test_helper_getUrl_conn_error(monkeypatch):
@@ -1177,14 +1127,14 @@ def test_helper_downloadBinary_writes_the_file_in_one_step(tmp_path, monkeypatch
     out = tmp_path / "archive.7z"
     out.write_bytes(b"what another run left")
     seen = []
-    write_part = helper._put_in_place
+    replace_file = helper.replace_file
 
     def put_in_place(part, *args):
-        # Until the download is complete and checked, the file another run may be reading stays as it was
-        seen.append((part.parent, part.name.startswith("archive.7z."), out.read_bytes()))
-        write_part(part, *args)
+        # Until the download is complete and checked, the file there stays as it was
+        seen.append((part.parent, part.name.endswith(helper.UNFINISHED_DOWNLOAD), out.read_bytes()))
+        replace_file(part, *args)
 
-    monkeypatch.setattr(helper, "_put_in_place", put_in_place)
+    monkeypatch.setattr(helper, "replace_file", put_in_place)
     helper.downloadBinaryFile(mirrors.QT_URL, out, "sha256", hashlib.sha256(content).digest(), (5, 5))
     assert seen == [(tmp_path, True, b"what another run left")]
     assert out.read_bytes() == content
@@ -1216,28 +1166,6 @@ def test_helper_downloadBinary_leaves_no_part_behind_when_the_connection_breaks(
     with pytest.raises(ArchiveConnectionError):
         helper.downloadBinaryFile("http://example.com/test.xml", tmp_path / "text.xml", "md5", bytes(16), 60)
     assert list(tmp_path.iterdir()) == []
-
-
-def test_helper_downloadBinary_keeps_the_file_another_run_has_open(tmp_path, monkeypatch):
-    content = os.urandom(500)
-    mirrors = MirrorsWithRanges(monkeypatch, content)
-    out = tmp_path / "archive.7z"
-    out.write_bytes(content)
-
-    def replace_held_file(source, destination):
-        # As Windows answers while another process has the file open
-        raise PermissionError(errno.EACCES, "The process cannot access the file", str(destination))
-
-    monkeypatch.setattr(helper.os, "replace", replace_held_file)
-    helper.downloadBinaryFile(mirrors.QT_URL, out, "sha256", hashlib.sha256(content).digest(), (5, 5))
-    assert out.read_bytes() == content
-    assert list(tmp_path.iterdir()) == [out]
-
-    # A file there with another checksum does not serve, and the error says why
-    out.write_bytes(b"a broken file")
-    with pytest.raises(PermissionError):
-        helper.downloadBinaryFile(mirrors.QT_URL, out, "sha256", hashlib.sha256(content).digest(), (5, 5))
-    assert list(tmp_path.iterdir()) == [out]
 
 
 class FullDisk:
@@ -1287,12 +1215,12 @@ def test_helper_downloadBinary_goes_elsewhere_after_a_broken_file(tmp_path, monk
     first, second, third = MirrorsWithRanges.MIRRORS
     mirrors = MirrorsWithRanges(monkeypatch, content, corrupt_mirrors=[first])
     # The first mirror is known to be the best, so the download goes to it alone
-    helper._servers_known[helper._server_of(first)] = helper.ServerFacts(9e6, 0.1)
+    helper._servers_known[helper._server_of(first)] = 9e6
     out = tmp_path / "archive.7z"
     with pytest.raises(ArchiveChecksumError):
         helper.downloadBinaryFile(mirrors.QT_URL, out, "sha256", hashlib.sha256(content).digest(), (5, 5))
     assert {url for url, _, _ in mirrors.asked} <= {first}
-    assert helper._servers_known[helper._server_of(first)] == helper.ServerFacts(0.0, 0.0)
+    assert helper._has_failed(first)
     # The installer's next attempt passes the mirror by, though Qt's server still sends the download there
     mirrors.asked.clear()
     mirrors.asked_for_file.clear()
@@ -1305,50 +1233,70 @@ def test_helper_downloadBinary_goes_elsewhere_after_a_broken_file(tmp_path, monk
 def test_helper_downloadBinary_in_ranges_asks_the_last_server_again(tmp_path, monkeypatch):
     content = os.urandom(3_000)
     first = MirrorsWithRanges.MIRRORS[0]
-    # More failures in a row than a server gets while others are left, fewer than the last one gets
-    mirrors = MirrorsWithRanges(monkeypatch, content, range_failures={first: helper.RANGE_ATTEMPTS_PER_SERVER + 1})
+    retries = Settings.max_retries_on_connection_error
+    mirrors = MirrorsWithRanges(monkeypatch, content, range_failures={first: retries})
     out = tmp_path / "archive.7z"
     helper._download_in_ranges([first], out, len(content), 1, (5, 5))
     assert out.read_bytes() == content
-    assert mirrors.ranges_from(first) == 10 + helper.RANGE_ATTEMPTS_PER_SERVER + 1
-    assert helper._server_of(first) not in helper._servers_known
+    assert mirrors.ranges_from(first) == 10 + retries
+    assert not helper._has_failed(first)
+    # Not once more than the settings say
+    mirrors.asked.clear()
+    mirrors.range_failures[first] = 1_000
+    with pytest.raises(ArchiveConnectionError):
+        helper._download_in_ranges([first], out, len(content), 1, (5, 5))
+    assert mirrors.ranges_from(first) == 1 + retries
 
 
-def test_helper_downloadBinary_in_ranges_asks_a_server_again_before_leaving_it(tmp_path, monkeypatch):
+def test_helper_downloadBinary_in_ranges_goes_on_at_once_while_there_is_another_server(tmp_path, monkeypatch):
     content = os.urandom(3_000)
     first, second, _ = MirrorsWithRanges.MIRRORS
     mirrors = MirrorsWithRanges(monkeypatch, content, range_failures={first: 1_000})
     out = tmp_path / "archive.7z"
     senders = helper._download_in_ranges([first, second], out, len(content), 1, (5, 5))
     assert out.read_bytes() == content
-    assert mirrors.ranges_from(first) == helper.RANGE_ATTEMPTS_PER_SERVER
+    assert mirrors.ranges_from(first) == 1
     assert senders == [second]
-    assert helper._servers_known[helper._server_of(first)] == helper.ServerFacts(0.0, 0.0)
+    # It fell silent, so the rest of the run passes it over
+    assert helper._has_failed(first)
 
 
-@pytest.mark.parametrize("status, asked", [(404, 1), (416, 1), (503, None), (429, None)])
-def test_helper_downloadBinary_in_ranges_leaves_a_server_at_once_for_a_final_answer(tmp_path, monkeypatch, status, asked):
+@pytest.mark.parametrize("status", [404, 416, 429, 503])
+def test_helper_downloadBinary_in_ranges_passes_a_server_that_refuses_over_for_the_file_alone(tmp_path, monkeypatch, status):
     content = os.urandom(3_000)
     first, second, _ = MirrorsWithRanges.MIRRORS
     mirrors = MirrorsWithRanges(monkeypatch, content, range_status={first: status})
     out = tmp_path / "archive.7z"
     helper._download_in_ranges([first, second], out, len(content), 1, (5, 5))
     assert out.read_bytes() == content
-    assert mirrors.ranges_from(first) == (asked or helper.RANGE_ATTEMPTS_PER_SERVER)
+    assert mirrors.ranges_from(first) == 1
+    assert not helper._has_failed(first)
+
+
+@pytest.mark.parametrize("status, asked", [(404, 1), (503, 6)])
+def test_helper_downloadBinary_in_ranges_asks_no_server_again_that_has_not_got_the_file(
+    tmp_path, monkeypatch, status, asked
+):
+    content = os.urandom(3_000)
+    first = MirrorsWithRanges.MIRRORS[0]
+    mirrors = MirrorsWithRanges(monkeypatch, content, range_status={first: status})
+    with pytest.raises(ArchiveConnectionError, match=f"answered a request for a range with {status}"):
+        helper._download_in_ranges([first], tmp_path / "archive.7z", len(content), 1, (5, 5))
+    assert mirrors.ranges_from(first) == asked
 
 
 def test_helper_downloadBinary_in_ranges_asks_servers_that_failed_before_when_no_other_is_left(tmp_path, monkeypatch):
     content = os.urandom(3_000)
     first = MirrorsWithRanges.MIRRORS[0]
     MirrorsWithRanges(monkeypatch, content)
-    helper._servers_known[helper._server_of(first)] = helper.ServerFacts(0.0, 0.0)
+    helper._servers_known[helper._server_of(first)] = 0.0
     out = tmp_path / "archive.7z"
     helper._download_in_ranges([first], out, len(content), 2, (5, 5))
     assert out.read_bytes() == content
 
 
 def test_helper_seconds_before_another_attempt():
-    assert [helper._seconds_before_attempt(failures) for failures in range(1, 6)] == [0.5, 1.0, 2.0, 4.0, 4.0]
+    assert [helper._seconds_before_attempt(failures) for failures in range(1, 6)] == [0.1, 0.2, 0.4, 0.8, 1.6]
 
 
 def test_helper_get_hash_stops_at_a_missing_checksum(monkeypatch):
@@ -1393,22 +1341,27 @@ def test_helper_get_hash_asks_again_when_a_mirror_it_was_sent_to_has_no_checksum
     assert len(asked) == 6
 
 
-def test_helper_get_hash_gives_up_after_its_time(monkeypatch):
-    now = [1000.0]
-    tries = []
-
-    def mock_getUrl(url, *args, **kwargs):
-        tries.append(url)
-        now[0] += 25
-        raise ArchiveConnectionError("Timed out")
-
-    monkeypatch.setattr(helper.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr("aqt.helper.getUrl", mock_getUrl)
-    monkeypatch.setattr(helper.SettingsClass, "max_retries_to_retrieve_hash", 100)
-    with pytest.raises(ChecksumDownloadFailure):
+def test_helper_get_hash_without_a_trusted_server(monkeypatch):
+    monkeypatch.setattr(helper.SettingsClass, "trusted_mirrors", [])
+    with pytest.raises(ChecksumDownloadFailure, match="name no server to trust"):
         get_hash("online/qtsdkrepository/archive.7z", "sha256", (5, 5))
-    # Attempts start at 0, 25 and 50 seconds; at 75 seconds the minute is over
-    assert len(tries) == 3
+
+
+def test_helper_get_hash_names_the_server_and_its_answer(monkeypatch):
+    monkeypatch.setattr(helper.SettingsClass, "backoff_factor", 0)
+    asked = []
+
+    def mock_get(session, url, **kwargs):
+        asked.append(url)
+        return Answer(url, 503)
+
+    monkeypatch.setattr(requests.Session, "get", mock_get)
+    with pytest.raises(ChecksumDownloadFailure) as e:
+        get_hash("online/qtsdkrepository/archive.7z", "sha256", (5, 5))
+    assert not isinstance(e.value, FileNotOnServer)
+    assert "https://download.qt.io/online/qtsdkrepository/archive.7z.sha256\nServer response code: 503" in str(e.value)
+    # One request for each try that the settings allow
+    assert len(asked) == Settings.max_retries_to_retrieve_hash
 
 
 def test_helper_getUrl_reuses_a_session_in_each_thread(monkeypatch):
@@ -1426,15 +1379,8 @@ def test_helper_getUrl_reuses_a_session_in_each_thread(monkeypatch):
     other_thread.join()
     assert sessions[0] is sessions[1]
     assert sessions[2] is not sessions[0]
-    retries = sessions[0].get_adapter("https://example.com").max_retries
-    assert retries.total == Settings.max_retries_on_connection_error
-    assert retries.backoff_factor == Settings.backoff_factor
-
-    # Other retry settings make a session of their own
-    monkeypatch.setattr(helper.SettingsClass, "backoff_factor", 2.5)
-    getUrl("https://example.com/four", (5, 5))
-    assert sessions[3] is not sessions[0]
-    assert sessions[3].get_adapter("https://example.com").max_retries.backoff_factor == 2.5
+    # It asks once: who asks again, and whom, is up to the caller
+    assert sessions[0].get_adapter("https://example.com").max_retries.total == 0
 
 
 def test_helper_getUrl_checks_the_bytes_it_received(monkeypatch):
@@ -1447,8 +1393,106 @@ def test_helper_getUrl_checks_the_bytes_it_received(monkeypatch):
     assert text == content.decode("latin-1")
 
 
-def test_helper_getUrl_missing_file(monkeypatch):
+@pytest.mark.parametrize(
+    "url, status, error",
+    [
+        ("https://download.qt.io/online/qtsdkrepository/Updates.xml", 404, FileNotOnServer),
+        ("https://download.qt.io/online/qtsdkrepository/Updates.xml", 410, FileNotOnServer),
+        ("https://download.qt.io/online/qtsdkrepository/Updates.xml", 503, ArchiveConnectionError),
+        ("https://download.qt.io/online/qtsdkrepository/Updates.xml", 403, ArchiveConnectionError),
+        # A mirror may only lack the file for now
+        ("https://mirror.example.com/online/qtsdkrepository/Updates.xml", 404, ArchiveConnectionError),
+    ],
+)
+def test_helper_getUrl_only_qts_own_server_says_that_a_file_does_not_exist(monkeypatch, url, status, error):
+    monkeypatch.setattr(helper, "_servers_known", {})
+    monkeypatch.setattr(requests.Session, "get", lambda session, url, **kwargs: Answer(url, status))
+    with pytest.raises(error) as e:
+        getUrl(url, (5, 5))
+    assert type(e.value) is error
+    assert f"{url}\nServer response code: {status}" in str(e.value)
+    # It answered, so it is asked again for other files
+    assert not helper._has_failed(url)
+
+
+def test_helper_getUrl_takes_any_servers_word_where_checksums_are_off(monkeypatch):
+    # Who turns them off may have a mirror of their own alone, and no way to Qt's server
+    monkeypatch.setattr(helper.SettingsClass, "ignore_hash", True)
     monkeypatch.setattr(requests.Session, "get", lambda session, url, **kwargs: Answer(url, 404))
-    # Still the error callers catch
-    with pytest.raises(ArchiveDownloadError, match="Server response code: 404"):
-        getUrl("https://example.com/Updates.xml", (5, 5))
+    with pytest.raises(FileNotOnServer):
+        getUrl("https://mirror.example.com/online/qtsdkrepository/Updates.xml", (5, 5))
+
+
+@pytest.mark.parametrize(
+    "location", ["/pub/a.txt", "//example.com/pub/a.txt", "https://example.com/pub/a.txt", "../pub/a.txt"]
+)
+def test_helper_getUrl_follows_a_redirect(monkeypatch, location):
+    asked = []
+
+    def mock_get(session, url, **kwargs):
+        asked.append(url)
+        return Answer(url, 302, headers={"Location": location}) if len(asked) == 1 else Answer(url, content=b"text")
+
+    monkeypatch.setattr(requests.Session, "get", mock_get)
+    assert getUrl("https://example.com/online/a.txt", (5, 5)) == "text"
+    assert asked[1] == "https://example.com/pub/a.txt"
+
+
+@pytest.mark.parametrize(
+    "error", [requests.exceptions.TooManyRedirects, requests.exceptions.InvalidURL, requests.exceptions.ContentDecodingError]
+)
+def test_helper_getUrl_names_the_server_whatever_goes_wrong(monkeypatch, error):
+    def fail(session, url, **kwargs):
+        raise error("an odd answer")
+
+    monkeypatch.setattr(requests.Session, "get", fail)
+    with pytest.raises(ArchiveConnectionError, match=f"https://example.com/a.txt: {error.__name__}"):
+        getUrl("https://example.com/a.txt", (5, 5))
+
+
+def test_helper_a_redirect_to_nowhere_is_an_answer_like_any_other(monkeypatch, tmp_path):
+    monkeypatch.setattr(requests.Session, "get", lambda session, url, **kwargs: Answer(url, 302))
+    with pytest.raises(ArchiveConnectionError, match="https://example.com/a.txt\nServer response code: 302"):
+        getUrl("https://example.com/a.txt", (5, 5))
+    with pytest.raises(ArchiveConnectionError, match="https://example.com/a.7z answered 302"):
+        helper.downloadBinaryFile("https://example.com/a.7z", tmp_path / "a.7z", "sha256", bytes(32), (5, 5))
+
+
+def test_helper_ask_in_turn(monkeypatch):
+    slept = []
+    monkeypatch.setattr(helper.time, "sleep", slept.append)
+    monkeypatch.setattr(helper, "_servers_known", {"https://dead.example.com/": 0.0})
+    servers = ["https://a.example.com", "https://dead.example.com", "https://b.example.com"]
+    asked = []
+
+    def deliver_at(attempt: int):
+        def ask(server):
+            asked.append(server[8:9])
+            if len(asked) < attempt:
+                raise ArchiveConnectionError(f"{server} answered 503")
+            return "a file"
+
+        asked.clear()
+        return ask
+
+    assert helper.ask_in_turn(deliver_at(1), servers) == "a file"
+    assert asked == ["a"]
+    # The next one at once, in the order of the list, and the last one again after a wait
+    assert helper.ask_in_turn(deliver_at(4), servers) == "a file"
+    assert asked == ["a", "b", "b", "b"] and slept == [0.1, 0.2]
+    with pytest.raises(ArchiveConnectionError, match="https://a.example.com answered 503\nNor did any of the 1 other"):
+        helper.ask_in_turn(deliver_at(100), servers)
+    assert len(asked) == 2 + Settings.max_retries_on_connection_error
+    # A server that failed before beats none
+    assert helper.ask_in_turn(deliver_at(1), servers[1:2]) == "a file"
+
+
+def test_helper_getUrl_passes_a_server_over_that_cannot_be_reached(monkeypatch):
+    def refuse(session, url, **kwargs):
+        raise requests.exceptions.ConnectTimeout("Timed out")
+
+    monkeypatch.setattr(helper, "_servers_known", {})
+    monkeypatch.setattr(requests.Session, "get", refuse)
+    with pytest.raises(ArchiveConnectionError):
+        getUrl("https://mirror.example.com/pub/online/qtsdkrepository/Updates.xml", (5, 5))
+    assert helper.servers_known() == {"https://mirror.example.com/pub/": 0.0}

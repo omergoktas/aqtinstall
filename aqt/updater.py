@@ -22,9 +22,11 @@
 # COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+import errno
 import logging
 import os
 import re
+import shutil
 import stat
 import subprocess
 from logging import getLogger
@@ -35,7 +37,7 @@ import patch_ng as patch
 
 from aqt.archives import TargetConfig
 from aqt.exceptions import UpdaterError
-from aqt.helper import Settings
+from aqt.helper import RECORDS_FOLDER, UNFINISHED_FILE, Settings, replace_file
 from aqt.metadata import ArchiveId, MetadataFactory, QtRepoProperty, SimpleSpec, Version
 
 dir_for_version = QtRepoProperty.dir_for_version
@@ -199,9 +201,36 @@ class Updater:
         self.qmake_path: Optional[Path] = None
         self.qconfigs: Dict[str, str] = {}
 
+    def _write(self, file: Path, data: Union[str, bytes], *, ending: str = os.linesep, is_executable: bool = False) -> None:
+        """Puts `data` in the place of `file` in one step, so that a run stopped meanwhile leaves
+        either the old file or the new one, and keeps the file's permissions. A file that holds
+        `data` already is left alone, so a Qt that needs no change may lie in a read-only folder."""
+        file = file.resolve()
+        content = data if isinstance(data, bytes) else data.replace("\n", ending).encode("UTF-8")
+        mode = None
+        if file.exists():
+            mode = file.stat().st_mode
+            wanted = mode | (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH if is_executable else 0)
+            if wanted == mode and file.read_bytes() == content:
+                return
+            mode = wanted
+        unfinished = self.prefix.parent.parent / RECORDS_FOLDER / f"{file.name}{UNFINISHED_FILE}"
+        unfinished.parent.mkdir(exist_ok=True)
+        try:
+            unfinished.write_bytes(content)
+            if mode is not None:
+                os.chmod(unfinished, mode)
+            replace_file(unfinished, file)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            # The Qt build is behind a link, on another disk
+            shutil.copy(unfinished, file)
+        finally:
+            unfinished.unlink(missing_ok=True)
+
     def _patch_binfile(self, file: Path, key: bytes, newpath: bytes) -> None:
         """Patch binary file with key/value"""
-        st = file.stat()
         data = file.read_bytes()
         idx = data.find(key)
         if idx < 0:
@@ -210,30 +239,22 @@ class Updater:
         oldlen = data[idx + len(key) :].find(b"\0")
         assert oldlen >= 0
         value = newpath + b"\0" * (oldlen - len(newpath))
-        data = data[: idx + len(key)] + value + data[idx + len(key) + len(value) :]
-        file.write_bytes(data)
-        os.chmod(str(file), st.st_mode)
+        self._write(file, data[: idx + len(key)] + value + data[idx + len(key) + len(value) :])
 
     def _append_string(self, file: Path, val: str) -> None:
         """Append string to file"""
-        st = file.stat()
         data, ending = _read_text(file)
-        data += val
-        file.write_text(data, "UTF-8", newline=ending)
-        os.chmod(str(file), st.st_mode)
+        self._write(file, data + val, ending=ending)
 
     def _patch_textfile(
         self, file: Path, old: Union[str, re.Pattern[str]], new: str, *, is_executable: bool = False
     ) -> None:
-        st = file.stat()
-        file_mode = st.st_mode | (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH if is_executable else 0)
         data, ending = _read_text(file)
         if isinstance(old, re.Pattern):
             data = old.sub(lambda _match: new, data)
         else:
             data = data.replace(old, new)
-        file.write_text(data, "UTF-8", newline=ending)
-        os.chmod(str(file), file_mode)
+        self._write(file, data, ending=ending, is_executable=is_executable)
 
     def _patch_textfile_if_changed(
         self, file: Path, transform: Callable[[str], str], *, is_executable: bool = False
@@ -247,11 +268,8 @@ class Updater:
         new_data = transform(data)
         if new_data == data:
             return False
-        st = file.stat()
-        file_mode = st.st_mode | (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH if is_executable else 0)
         self.logger.info("Patching {}".format(file))
-        file.write_text(new_data, "UTF-8", newline=ending)
-        os.chmod(str(file), file_mode)
+        self._write(file, new_data, ending=ending, is_executable=is_executable)
         return True
 
     def _iter_files(self, roots: Iterable[Path], pattern: str) -> Iterable[Path]:
@@ -575,37 +593,32 @@ class Updater:
         qt_dir = Path(base_dir, qt_version, arch_dir)
         bin_dir = qt_dir / "bin"
         if require_bin or bin_dir.is_dir():
-            with open(bin_dir / "qt.conf", "w", encoding="UTF-8") as f:
-                f.write(content)
+            self._write(bin_dir / "qt.conf", content)
         if not os_name.startswith("windows"):
             libexec_dir = qt_dir / "libexec"
             if libexec_dir.is_dir():
-                with open(libexec_dir / "qt.conf", "w", encoding="UTF-8") as f:
-                    f.write(content)
+                self._write(libexec_dir / "qt.conf", content)
 
     def make_qtenv2(self, base_dir: str, qt_version: str, arch_dir: str) -> None:
         """Prepare qtenv2.bat"""
-        with open(os.path.join(base_dir, qt_version, arch_dir, "bin", "qtenv2.bat"), "w", encoding="UTF-8") as f:
-            f.write("@echo off\n")
-            f.write("echo Setting up environment for Qt usage...\n")
-            f.write("set PATH={};%PATH%\n".format(os.path.join(base_dir, qt_version, arch_dir, "bin")))
-            f.write("cd /D {}\n".format(os.path.join(base_dir, qt_version, arch_dir)))
-            f.write("echo Remember to call vcvarsall.bat to complete environment setup!\n")
+        qt_dir = os.path.join(base_dir, qt_version, arch_dir)
+        bin_dir = os.path.join(qt_dir, "bin")
+        self._write(
+            Path(bin_dir, "qtenv2.bat"),
+            "@echo off\n"
+            "echo Setting up environment for Qt usage...\n"
+            f"set PATH={bin_dir};%PATH%\n"
+            f"cd /D {qt_dir}\n"
+            "echo Remember to call vcvarsall.bat to complete environment setup!\n",
+        )
 
     def set_license(self, base_dir: str, qt_version: str, arch_dir: str) -> None:
         """Update qconfig.pri as OpenSource"""
-        qconfig = os.path.join(base_dir, qt_version, arch_dir, "mkspecs", "qconfig.pri")
-        with open(qconfig, "r+", encoding="UTF-8", newline="") as f:
-            lines = f.readlines()
-            f.seek(0)
-            f.truncate()
-            for line in lines:
-                ending = line[len(line.rstrip("\r\n")) :]
-                if line.startswith("QT_EDITION ="):
-                    line = "QT_EDITION = OpenSource" + ending
-                if line.startswith("QT_LICHECK ="):
-                    line = "QT_LICHECK =" + ending
-                f.write(line)
+        qconfig = Path(base_dir, qt_version, arch_dir, "mkspecs", "qconfig.pri")
+        data, ending = _read_text(qconfig)
+        data = re.sub(r"^QT_EDITION =.*$", "QT_EDITION = OpenSource", data, flags=re.MULTILINE)
+        data = re.sub(r"^QT_LICHECK =.*$", "QT_LICHECK =", data, flags=re.MULTILINE)
+        self._write(qconfig, data, ending=ending)
 
     def patch_target_qt_conf(
         self, base_dir: str, qt_version: str, arch_dir: str, os_name: str, desktop_arch_dir: str
@@ -772,12 +785,12 @@ class Updater:
             raise UpdaterError(f"Updater caused an IO error: {e}") from e
 
     @classmethod
-    def update_doc_example_paths(cls, base_path: Path, version: Version) -> None:
-        """Points every build of a version at Docs/Qt-<version> and Examples/Qt-<version> when
-        those folders exist, or back at the build's own doc and examples folders otherwise."""
+    def update_doc_example_paths(cls, base_path: Path, version_dir: str) -> None:
+        """Points every build of a version, such as 6.12.0, at Docs/Qt-<version> and
+        Examples/Qt-<version> when those folders exist, or back at the build's own doc and
+        examples folders otherwise."""
         logger = getLogger("aqt.updater")
         base_path = Path(os.path.abspath(base_path))
-        version_dir = dir_for_version(version)
         try:
             for build in sorted(base_path.joinpath(version_dir).glob("*")):
                 if build.is_symlink() or not build.is_dir():

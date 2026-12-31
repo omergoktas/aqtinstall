@@ -23,29 +23,24 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import argparse
-import errno
 import gc
-import hashlib
 import itertools
-import json
 import multiprocessing
 import os
 import platform
 import posixpath
 import re
-import shutil
-import signal
-import stat
 import subprocess
 import sys
 import tarfile
 import time
 import zipfile
+from contextlib import ExitStack, contextmanager, suppress
 from logging import getLogger
 from logging.handlers import QueueHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, MutableMapping, Optional, Set, Tuple, cast
+from typing import Callable, Iterator, List, MutableMapping, Optional, Tuple, cast
 
 import py7zr
 
@@ -53,24 +48,30 @@ import aqt
 from aqt.archives import QtArchives, QtCreatorArchives, QtPackage, SrcDocExamplesArchives, ToolArchives
 from aqt.commercial import CommercialInstaller
 from aqt.exceptions import (
+    DISK_IS_FULL,
     AqtException,
     ArchiveChecksumError,
-    ArchiveDownloadError,
+    ArchiveConnectionError,
     ArchiveExtractionError,
     ArchiveListError,
+    ChecksumDownloadFailure,
     CliInputError,
     CliKeyboardInterrupt,
     DiskAccessNotPermitted,
     EmptyMetadata,
     FileInUseError,
+    FileNotOnServer,
     OutOfDiskSpace,
     OutOfMemory,
 )
 from aqt.helper import (
+    ARCHIVES_LOCK,
+    RECORDS_FOLDER,
+    UNFINISHED_FILE,
     ConnectionBudget,
     MyQueueListener,
-    ServerFacts,
     Settings,
+    clear_unfinished_downloads,
     download_installer,
     downloadBinaryFile,
     extract_auth,
@@ -83,10 +84,12 @@ from aqt.helper import (
     retry_on_bad_connection,
     retry_on_errors,
     safely_run_save_output,
+    servers_known,
     setup_logging,
     share_connection_budget,
     share_servers_known,
 )
+from aqt.lock import handed_to_a_program, only_run_in
 from aqt.metadata import (
     ArchiveId,
     MetadataFactory,
@@ -97,7 +100,18 @@ from aqt.metadata import (
     show_list,
     suggested_follow_up,
 )
+from aqt.records import (
+    INSTALL,
+    Record,
+    clear_unfinished,
+    installed_qt,
+    keep_builds_of,
+    lock_of,
+    uninstall_docs,
+    uninstall_qt,
+)
 from aqt.updater import Updater, dir_for_version
+from aqt.workers import Workers
 
 # 7z signature header ("7z\xbc\xaf\x27\x1c")
 SEVENZIP_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
@@ -243,6 +257,9 @@ class Cli:
         try:
             args.func(args)
             return 0
+        except KeyboardInterrupt:
+            self.logger.error("Stopped by keyboard interrupt.")
+            return 1
         except AqtException as e:
             self.logger.error(format(e), exc_info=Settings.print_stacktrace_on_error)
             if e.should_show_help:
@@ -367,6 +384,8 @@ class Cli:
             try:
                 meta = MetadataFactory(ArchiveId("qt", host, target), spec=_spec, base_url=base_url)
                 return meta.fetch_latest_version(ext)
+            except (ArchiveConnectionError, ChecksumDownloadFailure):
+                raise  # A server that failed does not say which versions there are
             except AqtException:
                 return None
 
@@ -395,7 +414,7 @@ class Cli:
         Choose archive download destination, based on context.
 
         There are three potential behaviors here:
-        1. By default, return a temp directory that will be removed on program exit.
+        1. By default, return `temp_dir`, a temporary directory that the caller removes.
         2. If the user has asked to keep archives, but has not specified a destination,
             we return Settings.archive_download_location ("." by default).
         3. If the user has asked to keep archives and specified a destination,
@@ -406,6 +425,61 @@ class Cli:
         dest = Path(archive_dest)
         dest.mkdir(parents=True, exist_ok=True)
         return dest
+
+    @contextmanager
+    def _folder_for_archives(
+        self, packages: List[QtPackage], base_dir: str, archive_dest: Optional[str], keep: bool, dry_run: bool
+    ) -> Iterator[Path]:
+        """
+        Yields the folder for the archives of an install of `packages` into `base_dir`, and keeps
+        every other run of aqt out of both folders meanwhile. What a stopped run left unfinished
+        there is cleared away: an earlier run's at the start, and this one's when it fails.
+        """
+        if dry_run:
+            yield Path()  # Nothing is downloaded
+            return
+        with ExitStack() as held:
+            if not held.enter_context(_only_run_that_installs(packages, base_dir)):
+                yield Path()  # Everything is there already
+                return
+            clear_unfinished(base_dir)
+            # Beside the records, where the next run clears away what a killed one leaves
+            records = Path(base_dir, RECORDS_FOLDER)
+            try:
+                records.mkdir(parents=True, exist_ok=True)  # Not there yet where the disk was too full for a lock
+                temp_dir = held.enter_context(TemporaryDirectory(UNFINISHED_FILE, dir=records, ignore_cleanup_errors=True))
+            except OSError as e:
+                if e.errno in DISK_IS_FULL:
+                    raise _out_of_disk_space() from e
+                raise
+            archives = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
+            if archives != Path(temp_dir):
+                # A folder that cannot be written to still serves as a cache of archives
+                with suppress(DiskAccessNotPermitted):
+                    held.enter_context(only_run_in(archives / ARCHIVES_LOCK))
+            clear_unfinished_downloads(archives)
+            try:
+                yield archives
+            except BaseException:
+                clear_unfinished(base_dir)
+                clear_unfinished_downloads(archives)
+                raise
+
+    @staticmethod
+    def _uninstall(base_dir: str, remove: Callable[[], None]) -> None:
+        """Calls `remove`, which removes something from `base_dir`, keeps every other run of aqt out
+        of there meanwhile, and clears away afterwards what else a stopped run left unfinished. Not
+        before: a removal that was stopped is then the one that `remove` goes on with."""
+        if not Path(base_dir, RECORDS_FOLDER).is_dir():
+            remove()  # Nothing is recorded there, and a lock would only leave a folder behind
+            return
+        with only_run_in(lock_of(base_dir)):
+            try:
+                remove()
+            except CliInputError:
+                clear_unfinished(base_dir)
+                raise
+            clear_unfinished(base_dir)
 
     def run_install_qt(self, args: InstallArgParser):
         """Run install subcommand"""
@@ -557,9 +631,10 @@ class Cli:
         for qt_package in qt_archives.get_packages():
             qt_package.qt_folder = qt_folder
 
-        with TemporaryDirectory() as temp_dir:
-            _archive_dest = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
-            run_installer(qt_archives.get_packages(), base_dir, sevenzip, keep, _archive_dest, dry_run=dry_run)
+        with self._folder_for_archives(qt_archives.get_packages(), base_dir, archive_dest, keep, dry_run) as _archive_dest:
+            run_installer(
+                qt_archives.get_packages(), base_dir, sevenzip, keep, _archive_dest, dry_run=dry_run, timeout=timeout
+            )
 
             if dry_run:
                 return
@@ -655,15 +730,15 @@ class Cli:
             ),
             base,
         )
-        with TemporaryDirectory() as temp_dir:
-            _archive_dest = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
-            run_installer(
-                srcdocexamples_archives.get_packages(), base_dir, sevenzip, keep, _archive_dest, dry_run=args.dry_run
-            )
+        packages = srcdocexamples_archives.get_packages()
+        with self._folder_for_archives(packages, base_dir, archive_dest, keep, args.dry_run) as _archive_dest:
+            run_installer(packages, base_dir, sevenzip, keep, _archive_dest, dry_run=args.dry_run, timeout=timeout)
             if args.dry_run:
                 return
             if flavor in ("doc", "examples"):
-                Updater.update_doc_example_paths(Path(base_dir), Version(qt_version))
+                Updater.update_doc_example_paths(Path(base_dir), dir_for_version(Version(qt_version)))
+            if getattr(args, "kde", False):
+                Updater.patch_kde(os.path.join(base_dir, qt_version, "Src"))
         self.logger.info("Finished installation")
 
     def run_install_src(self, args):
@@ -677,12 +752,6 @@ class Cli:
             raise CliInputError("KDE patch: unsupported version!!")
         start_time = time.perf_counter()
         self._run_src_doc_examples("src", args)
-        if args.kde:
-            if args.outputdir is None:
-                target_dir = os.path.join(os.getcwd(), args.qt_version, "Src")
-            else:
-                target_dir = os.path.join(args.outputdir, args.qt_version, "Src")
-            Updater.patch_kde(target_dir)
         self.logger.info("Time elapsed: {time:.8f} second".format(time=time.perf_counter() - start_time))
 
     def run_install_example(self, args):
@@ -725,7 +794,7 @@ class Cli:
             meta = MetadataFactory(archive_id, base_url=base, is_latest_version=True, tool_name=tool_name)
             try:
                 archs: List[str] = cast(list, meta.getList())
-            except ArchiveDownloadError as e:
+            except FileNotOnServer as e:
                 msg = f"Failed to locate XML data for the tool '{tool_name}'."
                 raise ArchiveListError(msg, suggested_action=suggested_follow_up(meta)) from e
 
@@ -744,9 +813,9 @@ class Cli:
                 ),
                 base,
             )
-            with TemporaryDirectory() as temp_dir:
-                _archive_dest = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
-                run_installer(tool_archives.get_packages(), base_dir, sevenzip, keep, _archive_dest, dry_run=args.dry_run)
+            packages = tool_archives.get_packages()
+            with self._folder_for_archives(packages, base_dir, archive_dest, keep, args.dry_run) as _archive_dest:
+                run_installer(packages, base_dir, sevenzip, keep, _archive_dest, dry_run=args.dry_run, timeout=timeout)
         self.logger.info("Finished installation")
         self.logger.info("Time elapsed: {time:.8f} second".format(time=time.perf_counter() - start_time))
 
@@ -783,15 +852,16 @@ class Cli:
             ),
             base,
         )
-        with TemporaryDirectory() as temp_dir:
-            _archive_dest = Cli.choose_archive_dest(archive_dest, keep, temp_dir)
+        packages = qtcreator_archives.get_packages()
+        with self._folder_for_archives(packages, base_dir, archive_dest, keep, args.dry_run) as _archive_dest:
             run_installer(
-                qtcreator_archives.get_packages(),
+                packages,
                 base_dir,
                 sevenzip,
                 keep,
                 _archive_dest,
                 dry_run=args.dry_run,
+                timeout=timeout,
             )
             if args.dry_run:
                 return
@@ -1041,13 +1111,23 @@ class Cli:
 
     def run_uninstall_qt(self, args: InstallArgParser) -> None:
         """Run the uninstall-qt subcommand: removes a Qt build that aqt installed, or only the
-        add-on modules named."""
+        parts named."""
         self.show_aqt_version()
         Cli._validate_version_str(args.qt_version)
         host, given_arch = Cli._host_and_arch(args.host, args.target, args.qt_version, args.arch)
         arch = self._set_arch(given_arch, host, args.target, args.qt_version)
         qt_folder = Cli._qt_folder(Cli._get_effective_os_name(host), arch, Version(args.qt_version))
-        uninstall_qt(args.outputdir or os.getcwd(), qt_folder, args.modules)
+        base_dir = args.outputdir or os.getcwd()
+        self._uninstall(base_dir, lambda: uninstall_qt(base_dir, qt_folder, args.modules))
+
+    def run_uninstall_doc(self, args: InstallArgParser) -> None:
+        """Run the uninstall-doc subcommand: removes the documentation of a Qt version that aqt
+        installed, or only that of the modules named."""
+        self.show_aqt_version()
+        Cli._validate_version_str(args.qt_version)
+        version_dir = dir_for_version(Version(args.qt_version))
+        base_dir = args.outputdir or os.getcwd()
+        self._uninstall(base_dir, lambda: uninstall_docs(base_dir, version_dir, args.modules))
 
     def run_list_installed(self, args: InstallArgParser) -> None:
         """Run the list-installed subcommand: prints a line for every Qt build that aqt installed
@@ -1092,7 +1172,25 @@ class Cli:
             "-m",
             "--modules",
             nargs="+",
-            help="Remove only these add-on modules, and leave the rest of the Qt (default: remove the whole Qt)",
+            help="Remove only these add-on modules, or parts of Qt itself such as qtsvg, and leave the rest of the Qt; "
+            "when the last part of Qt itself goes, the whole Qt does (default: remove the whole Qt)",
+        )
+
+    def _set_uninstall_doc_parser(self, uninstall_doc_parser):
+        uninstall_doc_parser.set_defaults(func=self.run_uninstall_doc)
+        uninstall_doc_parser.add_argument("qt_version", metavar="VERSION", help='Qt version in the format of "6.X.Y"')
+        uninstall_doc_parser.add_argument(
+            "-O",
+            "--outputdir",
+            nargs="?",
+            help="The output directory the documentation was installed into (default current directory)",
+        )
+        uninstall_doc_parser.add_argument(
+            "-m",
+            "--modules",
+            nargs="+",
+            help="Remove only the documentation of these modules, Qt's own such as qtcore and add-ons alike "
+            "(default: remove all documentation of the version)",
         )
 
     def _set_list_installed_parser(self, list_installed_parser):
@@ -1397,8 +1495,14 @@ class Cli:
         make_parser_it("install-qt", "Install Qt.", self._set_install_qt_parser, argparse.RawTextHelpFormatter)
         make_parser_it(
             "uninstall-qt",
-            "Remove a Qt that aqt installed, or only some of its add-on modules.",
+            "Remove a Qt that aqt installed, or only some of its parts.",
             self._set_uninstall_qt_parser,
+            None,
+        )
+        make_parser_it(
+            "uninstall-doc",
+            "Remove the documentation of a Qt version that aqt installed, or only that of some modules.",
+            self._set_uninstall_doc_parser,
             None,
         )
         make_parser_it(
@@ -1611,7 +1715,7 @@ class Cli:
             "--timeout",
             nargs="?",
             type=float,
-            help="Specify connection timeout for download site.",
+            help="Seconds a server may take to accept a connection, or send nothing after that (default: from the settings)",
         )
         list_parser.add_argument(
             "--spec",
@@ -1649,7 +1753,7 @@ class Cli:
             "--timeout",
             nargs="?",
             type=float,
-            help="Specify connection timeout for download site.(default: 5 sec)",
+            help="Seconds a server may take to accept a connection, or send nothing after that (default: from the settings)",
         )
         subparser.add_argument("-E", "--external", nargs="?", help="Specify external 7zip command path.")
         subparser.add_argument("--internal", action="store_true", help="Use internal extractor.")
@@ -1664,7 +1768,8 @@ class Cli:
             "--archive-dest",
             type=str,
             default=None,
-            help="Set the destination path for downloaded archives (temp directory by default).",
+            help="Set the destination path for downloaded archives (by default, a temporary directory "
+            "in the output directory's .aqtinstall folder).",
         )
         subparser.add_argument(
             "--dry-run",
@@ -1867,6 +1972,40 @@ def is_64bit() -> bool:
     return sys.maxsize > 1 << 32
 
 
+def _out_of_disk_space() -> OutOfDiskSpace:
+    return OutOfDiskSpace(
+        "Insufficient disk space to complete installation.",
+        suggested_action=[
+            "Check available disk space.",
+            "Check size requirements for installation.",
+        ],
+    )
+
+
+@contextmanager
+def _only_run_that_installs(packages: List[QtPackage], base_dir: str) -> Iterator[bool]:
+    """
+    Keeps every other run of aqt out of `base_dir` while `packages` are installed there. Yields
+    False where nothing can be written but all of them are installed already, so that such a run
+    ends well.
+    """
+    with ExitStack() as held:
+        may_write = True
+        try:
+            held.enter_context(only_run_in(lock_of(base_dir)))
+            records = lock_of(base_dir).parent
+            if records.is_dir() and not os.access(records, os.W_OK):  # The lock's file may be there already
+                raise DiskAccessNotPermitted(
+                    f"Failed to write to {records}: Permission denied",
+                    suggested_action=["Check that the folder is writable and does not hold files owned by another user."],
+                )
+        except DiskAccessNotPermitted:
+            if not all(Record.of(base_dir, qt_package).is_whole() for qt_package in packages):
+                raise
+            may_write = False
+        yield may_write
+
+
 def run_installer(
     archives: List[QtPackage],
     base_dir: str,
@@ -1874,11 +2013,43 @@ def run_installer(
     keep: bool,
     archive_dest: Path,
     dry_run: bool = False,
+    timeout: Optional[Tuple[float, float]] = None,
 ):
+    """
+    Installs the archives, each in a worker process.
+
+    An archive that an earlier run installed in full is passed over, so a run that was cut off
+    goes on where it stopped, and a run that asks for more than is there fetches only the rest.
+    No other run of aqt works in `base_dir` or `archive_dest` meanwhile. `timeout` holds the seconds
+    to wait for a connection and for an answer, by default those of the settings.
+    """
+    if dry_run:
+        _install(archives, base_dir, sevenzip, keep, archive_dest, dry_run=True)
+        return
+    with ExitStack() as held:
+        if held.enter_context(_only_run_that_installs(archives, base_dir)):
+            # A folder of this run's own for the archives lies in the folder that is locked already
+            if Path(base_dir, RECORDS_FOLDER) not in archive_dest.parents:
+                # One that cannot be written to still serves as a cache of archives
+                with suppress(DiskAccessNotPermitted):
+                    held.enter_context(only_run_in(archive_dest / ARCHIVES_LOCK))
+            keep_builds_of(base_dir, archives)
+        _install(archives, base_dir, sevenzip, keep, archive_dest, timeout=timeout)
+
+
+def _install(
+    archives: List[QtPackage],
+    base_dir: str,
+    sevenzip: Optional[str],
+    keep: bool,
+    archive_dest: Path,
+    dry_run: bool = False,
+    timeout: Optional[Tuple[float, float]] = None,
+) -> None:
     logger = getLogger("aqt.installer")
     left: List[QtPackage] = []
     for arc in archives:
-        if _is_installed(_installed_record(base_dir, arc), posixpath.join(base_dir, arc.archive_install_path)):
+        if Record.of(base_dir, arc).is_whole():
             if not dry_run:
                 logger.info("Already installed: {}".format(arc.archive))
         else:
@@ -1908,90 +2079,67 @@ def run_installer(
     if not left:
         return
 
-    manager = multiprocessing.Manager()
-    queue = manager.Queue(-1)
-    # What a download worker learns of the servers serves all of them: the first large archive
-    # shows which server is best, and every archive after it goes there
-    servers_known = manager.dict()
-    # The workers share the install's connections: a large archive downloads alone over all of
-    # them, small ones side by side over one each, and a worker unpacks what it has downloaded
-    # while the others download on
-    budget = ConnectionBudget(manager.Condition(), manager.dict(), Settings.connections)
-    listener = MyQueueListener(queue)
-    listener.start()
-    #
-    tasks = []
-    for arc in left:
-        tasks.append((arc, base_dir, sevenzip, queue, archive_dest, Settings.configfile, keep, servers_known, budget))
-    ctx = multiprocessing.get_context("spawn")
-    if is_64bit():
-        pool = ctx.Pool(Settings.concurrency, init_worker_sh, (), 4)
-    else:
-        pool = ctx.Pool(Settings.concurrency, init_worker_sh, (), 1)
-
-    def close_worker_pool_on_exception(exception: BaseException):
-        logger = getLogger("aqt.installer")
+    def say_stopped(exception: BaseException) -> None:
         logger.warning(f"Caught {exception.__class__.__name__}, terminating installer workers")
-        pool.terminate()
-        pool.join()
 
-    try:
-        pool.starmap(installer, tasks)
-        pool.close()
-        pool.join()
-    except PermissionError as e:  # subclass of OSError
-        close_worker_pool_on_exception(e)
-        raise DiskAccessNotPermitted.naming_the_file(
-            f"Failed to write to base directory at {base_dir}",
-            e,
-            ["Check that the destination is writable and does not already contain files owned by another user."],
-        ) from e
-    except OSError as e:
-        close_worker_pool_on_exception(e)
-        if e.errno == errno.ENOSPC:
-            raise OutOfDiskSpace(
-                "Insufficient disk space to complete installation.",
-                suggested_action=[
-                    "Check available disk space.",
-                    "Check size requirements for installation.",
-                ],
+    with Workers() as workers:
+        queue = workers.manager.Queue(-1)
+        # What a download worker learns of the servers serves all of them: the first large archive
+        # shows which server is best, and every archive after it goes there
+        known = workers.manager.dict()
+        known.update(servers_known())
+        # The workers share the install's connections: a large archive downloads alone over all of
+        # them, small ones side by side over one each, and a worker unpacks what it has downloaded
+        # while the others download on
+        budget = ConnectionBudget(workers.manager.Condition(), workers.manager.dict(), Settings.connections)
+        listener = MyQueueListener(queue)
+        listener.start()
+        tasks = [
+            (arc, base_dir, sevenzip, queue, archive_dest, Settings.configfile, keep, known, budget, timeout) for arc in left
+        ]
+        try:
+            workers.run(installer, tasks, Settings.concurrency)
+        except PermissionError as e:  # subclass of OSError
+            say_stopped(e)
+            raise DiskAccessNotPermitted.naming_the_file(
+                f"Failed to write to base directory at {base_dir}",
+                e,
+                ["Check that the destination is writable and does not already contain files owned by another user."],
             ) from e
-        else:
+        except OSError as e:
+            say_stopped(e)
+            if e.errno in DISK_IS_FULL:
+                raise _out_of_disk_space() from e
             raise
-    except KeyboardInterrupt as e:
-        close_worker_pool_on_exception(e)
-        raise CliKeyboardInterrupt("Installer halted by keyboard interrupt.") from e
-    except MemoryError as e:
-        close_worker_pool_on_exception(e)
-        alt_extractor_msg = (
-            "Please try using the '--external' flag to specify an alternate 7z extraction tool "
-            "(see https://aqtinstall.readthedocs.io/en/latest/cli.html#cmdoption-list-tool-external)"
-        )
-        if Settings.concurrency > 1:
-            docs_url = "https://aqtinstall.readthedocs.io/en/stable/configuration.html#configuration"
+        except KeyboardInterrupt as e:
+            say_stopped(e)
+            raise CliKeyboardInterrupt("Installer halted by keyboard interrupt.") from e
+        except MemoryError as e:
+            say_stopped(e)
+            alt_extractor_msg = (
+                "Please try using the '--external' flag to specify an alternate 7z extraction tool "
+                "(see https://aqtinstall.readthedocs.io/en/latest/cli.html#cmdoption-list-tool-external)"
+            )
+            if Settings.concurrency > 1:
+                docs_url = "https://aqtinstall.readthedocs.io/en/stable/configuration.html#configuration"
+                raise OutOfMemory(
+                    "Out of memory when downloading and extracting archives in parallel.",
+                    suggested_action=[
+                        f"Please reduce your 'concurrency' setting (see {docs_url})",
+                        alt_extractor_msg,
+                    ],
+                ) from e
             raise OutOfMemory(
-                "Out of memory when downloading and extracting archives in parallel.",
-                suggested_action=[
-                    f"Please reduce your 'concurrency' setting (see {docs_url})",
-                    alt_extractor_msg,
-                ],
-            ) from e
-        raise OutOfMemory(
-            "Out of memory when downloading and extracting archives.",
-            suggested_action=["Please free up more memory.", alt_extractor_msg],
-        )
-    except Exception as e:
-        close_worker_pool_on_exception(e)
-        raise e from e
-    finally:
-        # all done, close logging service for sub-processes
-        listener.enqueue_sentinel()
-        listener.stop()
-
-
-def init_worker_sh() -> None:
-    """Initialize worker signal handling"""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+                "Out of memory when downloading and extracting archives.",
+                suggested_action=["Please free up more memory.", alt_extractor_msg],
+            )
+        except Exception as e:
+            say_stopped(e)
+            raise
+        finally:
+            # all done, close logging service for sub-processes
+            listener.enqueue_sentinel()
+            listener.stop()
 
 
 def _is_7zfile(archive: Path) -> bool:
@@ -2010,283 +2158,11 @@ def _is_7zfile(archive: Path) -> bool:
         return False
 
 
-# The folder of the output folder that records which archives are installed there
-INSTALLED_RECORDS_FOLDER = ".aqtinstall"
-# How many of an archive's files its record names, to tell later that they are still there
-FILES_PER_INSTALLED_RECORD = 3
-
-
-def _installed_record(output_dir: str, qt_package: QtPackage) -> Path:
-    """Returns the file that records `qt_package`'s archive as installed into `output_dir`."""
-    digest = hashlib.sha256(qt_package.archive_path.encode("utf-8")).hexdigest()[:16]
-    return Path(output_dir) / INSTALLED_RECORDS_FOLDER / f"{qt_package.archive}.{digest}.json"
-
-
-def _files_list_of(record: Path) -> Path:
-    """Returns the file beside `record` that lists every file, link and folder its archive
-    brought, one a line, a folder with a slash at its end. Uninstalling the archive removes
-    them."""
-    return record.with_suffix(".files")
-
-
-def _has_its_files(facts: Dict[str, Any], extracted_to: str) -> bool:
-    """Tells whether the files that a record names are still where its archive was unpacked."""
-    files = facts.get("files")
-    return isinstance(files, list) and bool(files) and all(Path(extracted_to, file).exists() for file in files)
-
-
-def _is_installed(record: Path, extracted_to: str) -> bool:
-    """Tells whether the archive of `record` is installed: it was unpacked in full once, the list
-    of what it brought lies beside its record, and the files its record names are still where
-    they were unpacked. An archive without that list could not be uninstalled, so it counts as
-    not installed, and a later run installs it again and writes the list."""
-    try:
-        facts = json.loads(record.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(facts, dict) and _files_list_of(record).is_file() and _has_its_files(facts, extracted_to)
-
-
-def _write_whole(file: Path, text: str) -> None:
-    """Writes `file` so that it holds either all of `text` or nothing of it."""
-    unfinished = file.with_name(file.name + ".part")
-    unfinished.write_text(text, encoding="utf-8")
-    os.replace(unfinished, file)
-
-
-def _record_as_installed(record: Path, qt_package: QtPackage, extracted_to: str, names: List[str]) -> None:
-    """Records the archive as installed: what it is part of, a few of the files it brought, and
-    beside the record the list of everything it brought. An archive whose files are not known,
-    as with an external extraction tool, gets no record, and so is installed again by a later
-    run."""
-    brought: List[str] = []
-    samples: List[str] = []
-    for name in names:
-        path = Path(extracted_to, name)
-        if "\n" in name or "\r" in name:
-            continue
-        if path.is_symlink():
-            brought.append(name)
-        elif path.is_file():
-            brought.append(name)
-            if len(samples) < FILES_PER_INSTALLED_RECORD:
-                samples.append(name)
-        elif path.is_dir():
-            brought.append(name.rstrip("/") + "/")
-    if not samples:
-        return
-    record.parent.mkdir(parents=True, exist_ok=True)
-    _write_whole(_files_list_of(record), "".join(name + "\n" for name in brought))
-    facts = {
-        "archive": qt_package.archive_path,
-        "package": qt_package.pkg_update_name,
-        "archives_of_package": qt_package.archives_of_package,
-        "qt": qt_package.qt_folder,
-        "module": qt_package.module,
-        "into": qt_package.archive_install_path,
-        "files": samples,
-    }
-    _write_whole(record, json.dumps(facts, indent=1))
-
-
-def _records_of_qt(output_dir: str) -> List[Tuple[Path, Dict[str, Any]]]:
-    """Returns the record of every archive in `output_dir` that is part of a Qt build, with what
-    the record says."""
-    records: List[Tuple[Path, Dict[str, Any]]] = []
-    for record in sorted(Path(output_dir, INSTALLED_RECORDS_FOLDER).glob("*.json")):
-        try:
-            facts = json.loads(record.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(facts, dict) and isinstance(facts.get("qt"), str) and facts["qt"]:
-            records.append((record, facts))
-    return records
-
-
-def installed_qt(output_dir: str) -> Dict[str, Dict[str, bool]]:
-    """Returns the Qt builds that aqt installed into `output_dir`, each by its folder there, such
-    as 6.12.0/gcc_arm64. A build has its parts by name, Qt itself under the empty name and every
-    add-on module under its own, and for each part whether it is there in full: every archive of
-    its package has a record with the list of its files beside it, and the files the records name
-    are still there, as for install-qt. A part that has no record at all is not among them.
-    Nothing is asked of a server."""
-    parts: Dict[Tuple[str, str], List[int]] = {}
-    for record, facts in _records_of_qt(output_dir):
-        there, needed = parts.setdefault((facts["qt"], str(facts.get("module", ""))), [0, 0])
-        if _files_list_of(record).is_file() and _has_its_files(facts, os.path.join(output_dir, str(facts.get("into", "")))):
-            there += 1
-        try:
-            needed = max(needed, int(facts.get("archives_of_package", 0)))
-        except (TypeError, ValueError):
-            pass
-        parts[(facts["qt"], str(facts.get("module", "")))] = [there, needed]
-    builds: Dict[str, Dict[str, bool]] = {}
-    for (qt_folder, module), (there, needed) in parts.items():
-        builds.setdefault(qt_folder, {})[module] = there > 0 and there >= needed
-    return builds
-
-
-def _remove_file(path: str) -> None:
-    """Removes a file or a link. Windows refuses to remove a read-only file as it is, so there
-    the file is made writable first. Elsewhere it is the folder that decides, and a refusal
-    stands."""
-    try:
-        os.unlink(path)
-    except PermissionError:
-        if os.name != "nt" or os.path.islink(path):
-            raise
-        os.chmod(path, stat.S_IWRITE)
-        os.unlink(path)
-
-
-def _remove_folder(path: str) -> None:
-    """Removes a folder with all it holds, on Windows its read-only files too."""
-
-    def remove_read_only(remove: Any, failed: str, error: Any) -> None:
-        if os.path.islink(failed) or not os.path.isfile(failed):
-            raise error if isinstance(error, BaseException) else error[1]
-        os.chmod(failed, stat.S_IWRITE)
-        remove(failed)
-
-    if os.name != "nt":
-        shutil.rmtree(path)
-    else:
-        shutil.rmtree(path, onexc=remove_read_only)
-
-
-def uninstall_qt(output_dir: str, qt_folder: str, modules: Optional[List[str]] = None) -> None:
-    """Removes the Qt build that aqt installed into `qt_folder` of `output_dir`, such as
-    6.12.0/gcc_arm64, or only the add-on modules named.
-
-    A module goes file by file, from the lists that the records of its archives keep, together
-    with every folder that this leaves empty. A file or a folder that an archive which stays
-    also brought stays. With `modules` left out, the whole folder of the build goes; an empty list of modules
-    removes nothing. Nothing is asked of a server."""
-    logger = getLogger("aqt.installer")
-    records = [(record, facts) for record, facts in _records_of_qt(output_dir) if facts["qt"] == qt_folder]
-    if not records:
-        raise CliInputError(
-            f"No Qt in '{qt_folder}' is recorded in '{Path(output_dir, INSTALLED_RECORDS_FOLDER)}'. "
-            "aqt removes only what it installed itself."
-        )
-    qt_path = os.path.normpath(os.path.join(output_dir, qt_folder))
-    if os.path.islink(qt_path):
-        raise CliInputError(f"'{qt_path}' is a link to a folder. Remove the Qt it points to yourself.")
-
-    def forget(record: Path) -> None:
-        record.unlink(missing_ok=True)
-        _files_list_of(record).unlink(missing_ok=True)
-
-    # The records go before the files, so that a removal that fails halfway, as on a file that
-    # another program holds open on Windows, leaves what is left counted as not installed
-    if modules is None:
-        for record, _facts in records:
-            forget(record)
-        try:
-            if os.path.isdir(qt_path):
-                _remove_folder(qt_path)
-        except PermissionError as e:
-            raise DiskAccessNotPermitted.naming_the_file(
-                f"Failed to remove Qt from {qt_path}",
-                e,
-                [f"Remove '{qt_path}' yourself, or install that Qt again with install-qt and then remove it."],
-            ) from e
-        try:
-            os.rmdir(os.path.dirname(qt_path))
-        except OSError:
-            pass  # The version's folder holds other builds, or is the output folder itself
-        logger.info(f"Removed Qt from {qt_path}")
-        return
-
-    def brought_by(record: Path, facts: Dict[str, Any]) -> List[str]:
-        unpacked_to = os.path.join(output_dir, str(facts.get("into", "")))
-        names = _files_list_of(record).read_text(encoding="utf-8").splitlines()
-        return [os.path.normpath(os.path.join(unpacked_to, name)) for name in names if name]
-
-    # An extension is recorded without its version, however it was asked for
-    modules = [module.split("@", 1)[0] for module in modules]
-    if "" in modules:
-        raise CliInputError("A module to remove needs a name. To remove the whole Qt, leave --modules out.")
-    staying: Set[str] = set()
-    for record, facts in records:
-        if facts.get("module") not in modules:
-            try:
-                staying.update(brought_by(record, facts))
-            except OSError as e:
-                raise CliInputError(
-                    f"The record '{record}' has no list of its files, so aqt cannot tell which files "
-                    "a module shares with it. Install that Qt again, and then remove the module."
-                ) from e
-    inside = qt_path + os.sep
-    real_qt = os.path.realpath(qt_path) + os.sep
-    parents_in_qt: Dict[str, bool] = {}
-
-    def lies_in_qt(path: str) -> bool:
-        """Tells whether `path` lies in the build's folder itself, and not behind a link in it
-        that leads out of it."""
-        parent = os.path.dirname(path)
-        if parent not in parents_in_qt:
-            parents_in_qt[parent] = (os.path.realpath(parent) + os.sep).startswith(real_qt)
-        return parents_in_qt[parent]
-
-    leaving_paths: Dict[str, List[str]] = {}
-    for module in dict.fromkeys(modules):
-        leaving = [(record, facts) for record, facts in records if facts.get("module") == module]
-        if not leaving:
-            logger.warning(f"{module} is not recorded as installed in {qt_path}; nothing to remove")
-            continue
-        paths: List[str] = []
-        for record, facts in leaving:
-            try:
-                paths.extend(brought_by(record, facts))
-            except OSError as e:
-                raise CliInputError(
-                    f"The record of {module} has no list of its files ('{_files_list_of(record)}'). "
-                    "Install the module again, and then remove it."
-                ) from e
-        leaving_paths[module] = paths
-    # One module at a time, so that a module after one whose removal fails keeps its records and files
-    for module, paths in leaving_paths.items():
-        for record, facts in records:
-            if facts.get("module") == module:
-                forget(record)
-        removed = 0
-        folders: Set[str] = set()
-        try:
-            for path in paths:
-                if not path.startswith(inside) or path in staying or not lies_in_qt(path):
-                    continue
-                if os.path.islink(path) or os.path.isfile(path):
-                    _remove_file(path)
-                    removed += 1
-                    folder = os.path.dirname(path)
-                else:
-                    folder = path  # A folder that the archive brought, which may hold nothing
-                while folder.startswith(inside) and folder not in folders:
-                    folders.add(folder)
-                    folder = os.path.dirname(folder)
-        except PermissionError as e:
-            raise DiskAccessNotPermitted.naming_the_file(
-                f"Failed to remove {module} from {qt_path}",
-                e,
-                [f"Install {module} again with install-qt, and then remove it again."],
-            ) from e
-        # The longest path first, so a folder goes before the folder that holds it
-        for folder in sorted(folders, key=len, reverse=True):
-            if folder in staying:
-                continue
-            try:
-                os.rmdir(folder)
-            except OSError:
-                pass  # It still holds something that is not the module's, or it is gone
-        logger.info(f"Removed {module} from {qt_path}: {removed} files")
-
-
 def installer(*args, **kwargs) -> None:
     """
-    Runs `_install_archive` in a worker of multiprocessing.Pool(). An OSError crosses to the main
-    process without Windows' own error code, so a file that another program holds open is told
-    apart here, where the code is still known.
+    Runs `_install_archive` in a worker process. An OSError crosses to the main process without
+    Windows' own error code, so a file that another program holds open is told apart here, where
+    the code is still known.
     """
     try:
         _install_archive(*args, **kwargs)
@@ -2304,19 +2180,15 @@ def _install_archive(
     archive_dest: Path,
     settings_ini: str,
     keep: bool,
-    servers_known: Optional[MutableMapping[str, ServerFacts]] = None,
+    known: Optional[MutableMapping[str, float]] = None,
     budget: Optional[ConnectionBudget] = None,
+    timeout: Optional[Tuple[float, float]] = None,
 ) -> None:
-    """
-    Installer function to download archive files and extract it.
-
-    An archive that an earlier run installed in full is passed over, so a run that was cut off
-    goes on where it stopped, and a run that asks for more than is there fetches only the rest.
-    """
+    """Installer function to download archive files and extract it."""
     name = qt_package.name
     base_url = qt_package.base_url
     archive: Path = archive_dest / qt_package.archive
-    record = _installed_record(base_dir, qt_package)
+    record = Record.of(base_dir, qt_package)
     base_dir = posixpath.join(base_dir, qt_package.archive_install_path)
     start_time = time.perf_counter()
     Settings.load_settings(file=settings_ini)
@@ -2328,20 +2200,11 @@ def _install_archive(
         handler.close()
         logger.removeHandler(handler)
     logger.addHandler(qh)
-    if servers_known is not None:
-        share_servers_known(servers_known)
+    if known is not None:
+        share_servers_known(known)
     if budget is not None:
         share_connection_budget(budget)
-    # Kept or not, an installed archive is neither downloaded nor unpacked again: --keep keeps
-    # what a run downloads, it does not make a run download what is installed
-    if _is_installed(record, base_dir):
-        logger.info("Already installed: {}".format(qt_package.archive))
-        qh.flush()
-        qh.close()
-        logger.removeHandler(qh)
-        return
-    #
-    timeout = (Settings.connection_timeout, Settings.response_timeout)
+    timeout = timeout or (Settings.connection_timeout, Settings.response_timeout)
     hash = get_hash(qt_package.archive_path, Settings.hash_algorithm, timeout) if not Settings.ignore_hash else None
 
     # A kept archive that an earlier run left in the archive folder serves again, once its
@@ -2364,39 +2227,45 @@ def _install_archive(
     gc.collect()
 
     is_7z = _is_7zfile(archive)
-    names: List[str] = []
     if tarfile.is_tarfile(archive):
         with tarfile.open(archive) as tar_archive:
-            names = tar_archive.getnames()
+            record.begin(qt_package, [m.name + "/" if m.isdir() else m.name for m in tar_archive.getmembers()])
             tar_archive.extractall(filter="tar", path=base_dir)
+            record.finish()
     elif is_7z and command is None:
         with py7zr.SevenZipFile(archive, "r") as szf:
-            names = szf.getnames()
+            record.begin(qt_package, [f.filename + "/" if f.is_directory else f.filename for f in szf.list()])
             szf.extractall(path=base_dir)
+            record.finish()
     elif not is_7z and zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as zip_archive:
-            names = zip_archive.namelist()
+            record.begin(qt_package, zip_archive.namelist())
             zip_archive.extractall(path=base_dir)
+            record.finish()
     elif command is not None:
         # A 7z archive, or a format not recognized here, which the external tool may still know
         command_args = [command, "x", "-aoa", "-bd", "-y", "-o{}".format(base_dir), str(archive)]
+        if record.facts:
+            # The tool does not say what it unpacks, but an earlier install of the archive did
+            record.mark(INSTALL)
         try:
-            proc = subprocess.run(command_args, capture_output=True, check=True, text=True)
+            proc = subprocess.run(command_args, capture_output=True, check=True, text=True, **handed_to_a_program())
             logger.debug(proc.stdout)
         except subprocess.CalledProcessError as cpe:
             msg = "\n".join(filter(None, [f"Extraction error: {cpe.returncode}", cpe.stdout, cpe.stderr]))
             raise ArchiveExtractionError(msg) from cpe
+        if record.facts:
+            record.finish()
     else:
         raise ArchiveExtractionError(
             f"Unable to extract '{archive.name}': unrecognized archive format (expected tar, 7z or zip)"
         )
-    _record_as_installed(record, qt_package, base_dir, names)
     if not keep:
         try:
             os.unlink(archive)
         except (FileNotFoundError, PermissionError) as e:
-            # Another run that shares the archive folder deleted it first, or still unpacks it
-            logger.warning(f"Left {archive} in place, which another install may still use: {e.strerror}")
+            # A virus scanner may hold it, and where the file system knows no locks, another run may use it too
+            logger.warning(f"Left {archive} in place, which another program may still use: {e.strerror}")
     logger.info("Finished installation of {} in {:.8f}".format(archive.name, time.perf_counter() - start_time))
     gc.collect()
     qh.flush()

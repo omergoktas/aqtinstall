@@ -1,11 +1,13 @@
 import errno
 import hashlib
+import json
 import logging
 import os
 import pickle
 import posixpath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -16,54 +18,27 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from pkgutil import resolve_name
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import py7zr
 import pytest
 
+import aqt
 from aqt.archives import QtPackage
 from aqt.exceptions import (
-    ArchiveDownloadError,
     ArchiveExtractionError,
     CliInputError,
     DiskAccessNotPermitted,
     FileInUseError,
+    FileNotOnServer,
+    OutOfDiskSpace,
 )
 from aqt.helper import Settings
-from aqt.installer import SEVENZIP_SIGNATURE, Cli, installed_qt, installer, run_installer, uninstall_qt
-
-
-class MockMultiprocessingContext:
-    """
-    By default, monkeypatch will only patch objects in the main process.
-    When multiprocessing is used, child processes will not be patched.
-    This class forces all work to be done in the main process, so that all
-    patched objects remain patched.
-
-    NOTE: This probably isn't the right way to solve the problem, but it is
-    the only way I have found to solve it.
-    """
-
-    def __init__(self, *args):
-        pass
-
-    class Pool:
-        def __init__(self, *args):
-            pass
-
-        def starmap(self, func: Callable, func_args: List[Tuple], *args):
-            for set_of_args in func_args:
-                func(*set_of_args)
-
-        def close(self):
-            pass
-
-        def join(self):
-            pass
-
-        def terminate(self):
-            pass
+from aqt.installer import SEVENZIP_SIGNATURE, Cli, installer, run_installer
+from aqt.lock import holds, only_run_in
+from aqt.records import clear_unfinished, installed_qt, lock_of, uninstall_docs, uninstall_qt
 
 
 class MockMultiprocessingManager:
@@ -85,6 +60,29 @@ class MockMultiprocessingManager:
 
         def get(self, *args):
             return None
+
+
+class MockWorkers:
+    """
+    By default, monkeypatch will only patch objects in the main process.
+    When multiprocessing is used, child processes will not be patched.
+    This class forces all work to be done in the main process, so that all
+    patched objects remain patched.
+
+    NOTE: This probably isn't the right way to solve the problem, but it is
+    the only way I have found to solve it.
+    """
+
+    def __enter__(self):
+        self.manager = MockMultiprocessingManager()
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def run(self, work: Callable, tasks: List[Tuple], count: int):
+        for arguments in tasks:
+            work(*arguments)
 
 
 GET_URL_TYPE = Callable[[str, Any], str]
@@ -295,7 +293,7 @@ def make_mock_geturl_download_archive(
         extensions urls may or may not exist.
         """
         if "/extensions/" in url:
-            raise ArchiveDownloadError(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
+            raise FileNotOnServer(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
 
         assert False, f"No mocked url available for '{url}'"
 
@@ -316,15 +314,7 @@ def make_mock_geturl_download_archive(
 @pytest.fixture(autouse=True)
 def disable_multiprocessing(monkeypatch):
     # This blocks all multiprocessing, which would otherwise spawn processes that are not monkeypatched
-    monkeypatch.setattr(
-        "aqt.installer.multiprocessing.get_context",
-        lambda *args: MockMultiprocessingContext(),
-    )
-
-    monkeypatch.setattr(
-        "aqt.installer.multiprocessing.Manager",
-        MockMultiprocessingManager,
-    )
+    monkeypatch.setattr("aqt.installer.Workers", MockWorkers)
 
 
 def qtcharts_module(ver: str, arch: str) -> MockArchive:
@@ -1832,7 +1822,7 @@ def test_install_nonexistent_archives(monkeypatch, capsys, cmd, xml_file: Option
 
     def mock_get_url(url, *args, **kwargs):
         if not xml_file:
-            raise ArchiveDownloadError(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
+            raise FileNotOnServer(f"Failed to retrieve file at {url}\nServer response code: 404, reason: Not Found")
         return xml
 
     monkeypatch.setattr("aqt.archives.getUrl", mock_get_url)
@@ -1927,7 +1917,7 @@ def file_in_use_error(filename: str) -> PermissionError:
             PermissionError(),
             "../aqt/settings.ini",
             "WARNING : Caught PermissionError, terminating installer workers\n"
-            f"ERROR   : Failed to write to base directory at {os.getcwd()}\n"
+            "ERROR   : Failed to write to base directory at CWD\n"
             "==============================Suggested follow-up:==============================\n"
             "* Check that the destination is writable and does not already contain files owned by another user.",
             1,
@@ -1936,7 +1926,7 @@ def file_in_use_error(filename: str) -> PermissionError:
             PermissionError(errno.EACCES, "Permission denied", "/qt/6.1.0/mingw81_64/bin/Qt6Core.dll"),
             "../aqt/settings.ini",
             "WARNING : Caught PermissionError, terminating installer workers\n"
-            f"ERROR   : Failed to write to base directory at {os.getcwd()}: "
+            "ERROR   : Failed to write to base directory at CWD: "
             "Permission denied: '/qt/6.1.0/mingw81_64/bin/Qt6Core.dll'\n"
             "==============================Suggested follow-up:==============================\n"
             "* Check that the destination is writable and does not already contain files owned by another user.",
@@ -1946,7 +1936,7 @@ def file_in_use_error(filename: str) -> PermissionError:
             file_in_use_error("C:/Qt/6.1.0/mingw81_64/bin/Qt6Core.dll"),
             "../aqt/settings.ini",
             "WARNING : Caught PermissionError, terminating installer workers\n"
-            f"ERROR   : Failed to write to base directory at {os.getcwd()}: "
+            "ERROR   : Failed to write to base directory at CWD: "
             "The file is in use by another program: 'C:/Qt/6.1.0/mingw81_64/bin/Qt6Core.dll'\n"
             "==============================Suggested follow-up:==============================\n"
             "* Close the program that uses the file, such as a running Qt app or Qt Creator.\n"
@@ -1955,7 +1945,9 @@ def file_in_use_error(filename: str) -> PermissionError:
         ),
     ),
 )
-def test_install_pool_exception(monkeypatch, capsys, exception, settings_file, expect_end_msg, expect_return):
+def test_install_pool_exception(monkeypatch, tmp_path, capsys, exception, settings_file, expect_end_msg, expect_return):
+    monkeypatch.chdir(tmp_path)
+
     def mock_installer_func(*args):
         raise exception
 
@@ -1975,7 +1967,7 @@ def test_install_pool_exception(monkeypatch, capsys, exception, settings_file, e
     cli = Cli()
     assert expect_return == cli.run(cmd)
     out, err = capsys.readouterr()
-    assert err.rstrip().endswith(expect_end_msg)
+    assert err.rstrip().endswith(expect_end_msg.replace("CWD", os.getcwd()))
 
 
 def test_install_installer_archive_extraction_err(monkeypatch):
@@ -2213,7 +2205,7 @@ def test_install_installer_archive_route(monkeypatch, content, looks_like_zip, c
             def extractall(self, path):
                 pass
 
-            def getnames(self):
+            def list(self):
                 return []
 
             def namelist(self):
@@ -2263,7 +2255,9 @@ def make_one_file_archive(folder: Path) -> QtPackage:
     )
 
 
-def install_one_file_archive(monkeypatch, folder: Path, qt_package: QtPackage, **more) -> List[str]:
+def install_one_file_archive(
+    monkeypatch, folder: Path, qt_package: QtPackage, keep: bool = False, digest: Any = ""
+) -> List[str]:
     """Installs the archive into the folder's `out`, and returns what happened, in order"""
     happened: List[str] = []
 
@@ -2271,18 +2265,9 @@ def install_one_file_archive(monkeypatch, folder: Path, qt_package: QtPackage, *
         happened.append("downloaded")
         shutil.copy(folder / "made.7z", out)
 
-    monkeypatch.setattr("aqt.installer.get_hash", lambda *args, **kwargs: "")
+    monkeypatch.setattr("aqt.installer.get_hash", lambda *args, **kwargs: digest)
     monkeypatch.setattr("aqt.installer.downloadBinaryFile", mock_download)
-    installer(
-        qt_package=qt_package,
-        base_dir=str(folder / "out"),
-        command=None,
-        queue=MockMultiprocessingManager.Queue(),
-        archive_dest=folder,
-        settings_ini=Settings.configfile,
-        keep=more.pop("keep", False),
-        **more,
-    )
+    run_installer([qt_package], str(folder / "out"), None, keep, folder)
     return happened
 
 
@@ -2325,24 +2310,7 @@ def test_install_installer_takes_a_kept_archive_from_the_archive_folder(monkeypa
     assert (tmp_path / "archive.7z").read_bytes() == made
 
     def install_with_hash(digest: bytes) -> List[str]:
-        happened: List[str] = []
-
-        def mock_download(url, out, *args):
-            happened.append("downloaded")
-            shutil.copy(tmp_path / "made.7z", out)
-
-        monkeypatch.setattr("aqt.installer.get_hash", lambda *args, **kwargs: digest)
-        monkeypatch.setattr("aqt.installer.downloadBinaryFile", mock_download)
-        installer(
-            qt_package=qt_package,
-            base_dir=str(tmp_path / "out"),
-            command=None,
-            queue=MockMultiprocessingManager.Queue(),
-            archive_dest=tmp_path,
-            settings_ini=Settings.configfile,
-            keep=True,
-        )
-        return happened
+        return install_one_file_archive(monkeypatch, tmp_path, qt_package, keep=True, digest=digest)
 
     right = hashlib.sha256(made).digest()
     # Installed: nothing to do
@@ -2376,12 +2344,12 @@ def install_archive(monkeypatch, folder: Path, name: str, files: Dict[str, Optio
         "base_url",
         f"online/qtsdkrepository/{name}.7z",
         f"{name}.7z",
-        "",
+        facts.get("into", ""),
         "package_desc",
         "pkg_update_name",
         module=facts.get("module", ""),
         archives_of_package=facts.get("archives_of_package", 1),
-        qt_folder="6.9.9/gcc_64",
+        qt_folder=facts.get("qt_folder", "6.9.9/gcc_64"),
     )
     monkeypatch.setattr("aqt.installer.get_hash", lambda *args, **kwargs: "")
     monkeypatch.setattr("aqt.installer.downloadBinaryFile", lambda url, out, *args: shutil.copy(made / f"{name}.7z", out))
@@ -2430,7 +2398,8 @@ def install_qt_with_a_module(monkeypatch, folder: Path) -> Path:
 
 
 def records_of(folder: Path) -> List[str]:
-    return sorted(record.name.split(".7z.")[0] + record.suffix for record in (folder / "out" / ".aqtinstall").iterdir())
+    records = (folder / "out" / ".aqtinstall").glob("*.7z.*")
+    return sorted(record.name.split(".7z.")[0] + record.suffix for record in records)
 
 
 def test_installed_qt_tells_the_builds_and_their_modules(monkeypatch, tmp_path):
@@ -2541,24 +2510,23 @@ def test_uninstall_qt_that_fails_halfway_leaves_the_rest_counted_as_not_installe
     def in_use(path: str) -> None:
         raise file_in_use_error(path)
 
-    monkeypatch.setattr("aqt.installer._remove_file", in_use)
+    monkeypatch.setattr("aqt.records._remove_file", in_use)
     with pytest.raises(DiskAccessNotPermitted) as error:
         uninstall_qt(out, "6.9.9/gcc_64", ["qtextra"])
     assert f"Failed to remove qtextra from {qt}: The file is in use by another program: '{qt}" in format(error.value)
     assert (qt / "lib" / "libextra").exists()
-    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
-    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True}}
+    assert len(records_of(tmp_path)) == 6
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True, "qtextra": False}}
 
-    monkeypatch.setattr("aqt.installer._remove_folder", in_use)
+    monkeypatch.setattr("aqt.records._remove_folder", in_use)
     with pytest.raises(DiskAccessNotPermitted) as error:
         uninstall_qt(out, "6.9.9/gcc_64")
     assert f"Failed to remove Qt from {qt}: The file is in use by another program: '{qt}'" in format(error.value)
     assert (qt / "bin" / "tool").exists()
-    assert records_of(tmp_path) == []
-    assert installed_qt(out) == {}
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": False, "qtextra": False}}
 
 
-def test_uninstall_qt_of_two_modules_keeps_the_second_when_the_first_fails(monkeypatch, tmp_path):
+def test_uninstall_qt_of_two_modules_removes_the_second_when_the_first_fails(monkeypatch, tmp_path):
     qt = install_qt_with_a_module(monkeypatch, tmp_path)
     install_archive(monkeypatch, tmp_path, "qtother", {"6.9.9/gcc_64/lib/libother": b"other"}, module="qtother")
     out = str(tmp_path / "out")
@@ -2568,11 +2536,17 @@ def test_uninstall_qt_of_two_modules_keeps_the_second_when_the_first_fails(monke
             raise file_in_use_error(path)
         os.remove(path)
 
-    monkeypatch.setattr("aqt.installer._remove_file", in_use_for_qtextra)
-    with pytest.raises(DiskAccessNotPermitted):
-        uninstall_qt(out, "6.9.9/gcc_64", ["qtextra", "qtother"])
-    assert (qt / "lib" / "libother").exists()
-    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json", "qtother.files", "qtother.json"]
+    with monkeypatch.context() as patched:
+        patched.setattr("aqt.records._remove_file", in_use_for_qtextra)
+        with pytest.raises(DiskAccessNotPermitted):
+            uninstall_qt(out, "6.9.9/gcc_64", ["qtextra", "qtother"])
+    assert not (qt / "lib" / "libother").exists()
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json", "qtextra.files", "qtextra.json"]
+    # The next run finishes what this one could not
+    with only_run_in(lock_of(out)):
+        clear_unfinished(out)
+    assert not (qt / "lib" / "libextra").exists()
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
 
 
 def test_installer_tells_a_file_in_use_apart_for_the_main_process(monkeypatch):
@@ -2620,8 +2594,7 @@ def test_run_installer_starts_no_workers_when_everything_is_installed(monkeypatc
     def no_workers(*args):
         assert False, "Nothing is left to install, so no worker is needed"
 
-    monkeypatch.setattr("aqt.installer.multiprocessing.Manager", no_workers)
-    monkeypatch.setattr("aqt.installer.multiprocessing.get_context", no_workers)
+    monkeypatch.setattr("aqt.installer.Workers", no_workers)
     Cli()._setup_settings()
     run_installer([qt_package], str(tmp_path / "out"), None, False, tmp_path)
     assert capsys.readouterr().err.endswith("INFO    : Already installed: archive.7z\n")
@@ -2744,3 +2717,521 @@ def test_install_installs_again_an_archive_whose_record_has_no_list_of_files(mon
     install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
     assert tool.read_bytes() == b"a tool"
     assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
+
+
+@contextmanager
+def stopped_at(monkeypatch, target: str, call: int, *, after: bool = False):
+    """Stops the run, as Ctrl+C does, at the given call of the function named, or right after it"""
+    real = resolve_name(target)
+    calls: List[int] = []
+
+    def stop(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == call and not after:
+            raise KeyboardInterrupt
+        done = real(*args, **kwargs)
+        if len(calls) == call:
+            raise KeyboardInterrupt
+        return done
+
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(target, stop)
+        yield
+
+
+def files_of(folder: Path) -> Dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def clear_away(folder: Path) -> None:
+    out = str(folder / "out")
+    with only_run_in(lock_of(out)):
+        clear_unfinished(out)
+
+
+EXTRA = {
+    "6.9.9/gcc_64/lib/libextra": b"extra",
+    "6.9.9/gcc_64/lib/shared": b"shared",
+    "6.9.9/gcc_64/qml/Extra/qmldir": b"module Extra",
+}
+
+
+def test_what_a_stopped_install_left_is_cleared_away(monkeypatch, tmp_path):
+    out = tmp_path / "out"
+    install_archive(
+        monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool", "6.9.9/gcc_64/lib/shared": b"shared"}
+    )
+    clear_away(tmp_path)
+    before = files_of(out)
+    # Stopped with all files unpacked, but before the record says so
+    with stopped_at(monkeypatch, "aqt.records.Record.finish", 1):
+        install_archive(monkeypatch, tmp_path, "qtextra", EXTRA, module="qtextra")
+    assert (out / "6.9.9" / "gcc_64" / "lib" / "libextra").exists()
+    assert installed_qt(str(out)) == {"6.9.9/gcc_64": {"": True, "qtextra": False}}
+    # A kill leaves the archives it had downloaded too
+    (out / ".aqtinstall" / "tmpabc.part").mkdir()
+    (out / ".aqtinstall" / "tmpabc.part" / "qtextra.7z").write_bytes(b"an archive")
+    # Another run may be at work there, unless this one has the folder's lock
+    clear_unfinished(str(out))
+    assert (out / "6.9.9" / "gcc_64" / "lib" / "libextra").exists()
+    clear_away(tmp_path)
+    assert files_of(out) == before
+    assert not (out / "6.9.9" / "gcc_64" / "qml").exists()
+    assert installed_qt(str(out)) == {"6.9.9/gcc_64": {"": True}}
+
+
+def test_a_stopped_install_that_runs_again_ends_as_one_that_was_not_stopped(monkeypatch, tmp_path):
+    for folder in (tmp_path / "once", tmp_path / "twice"):
+        folder.mkdir()
+        if folder.name == "twice":
+            with stopped_at(monkeypatch, "aqt.records.Record.finish", 1):
+                install_archive(monkeypatch, folder, "qtextra", EXTRA, module="qtextra")
+        install_archive(monkeypatch, folder, "qtextra", EXTRA, module="qtextra")
+    assert files_of(tmp_path / "twice" / "out") == files_of(tmp_path / "once" / "out")
+
+
+def test_what_is_in_the_way_of_an_archive_goes(monkeypatch, tmp_path):
+    # What an aqt from before the records left, which no later run got past
+    lib = tmp_path / "out" / "6.9.9" / "gcc_64" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "shared").write_bytes(b"half")
+    os.chmod(lib / "shared", stat.S_IREAD)
+    if sys.platform != "win32":
+        (lib / "libextra").symlink_to("nowhere")
+    install_archive(monkeypatch, tmp_path, "qtextra", EXTRA, module="qtextra")
+    assert (lib / "shared").read_bytes() == b"shared"
+    assert (lib / "libextra").read_bytes() == b"extra" and not (lib / "libextra").is_symlink()
+
+
+def test_a_stopped_removal_goes_on_with_the_next_run(monkeypatch, tmp_path):
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    with stopped_at(monkeypatch, "aqt.records._remove_file", 1, after=True):
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtextra"])
+    assert len(records_of(tmp_path)) == 6
+    clear_away(tmp_path)
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
+    assert not (qt / "lib" / "libextra").exists() and not (qt / "qml").exists()
+    assert (qt / "lib" / "shared").exists()
+    # And so does the removal of a whole Qt, whatever is on no archive's list
+    (qt / "bin" / "qt.conf").write_text("[Paths]")
+    with stopped_at(monkeypatch, "aqt.records._remove_folder", 1):
+        uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64")
+    assert qt.exists()
+    clear_away(tmp_path)
+    assert not qt.parent.exists()
+    assert records_of(tmp_path) == []
+
+
+def test_uninstall_qt_takes_parts_of_qt_itself_and_with_the_last_the_whole_qt(monkeypatch, tmp_path, capsys):
+    qt = tmp_path / "out" / "6.9.9" / "gcc_64"
+    out = str(tmp_path / "out")
+    parts = {"qtbase": "bin/tool", "qtsvg": "lib/libsvg", "qtdoc": "doc/index"}
+    for name, file in parts.items():
+        install_archive(monkeypatch, tmp_path, f"{name}-Linux", {f"6.9.9/gcc_64/{file}": b"a file"}, archives_of_package=3)
+    install_archive(monkeypatch, tmp_path, "qtextra", EXTRA, module="qtextra")
+    (qt / "bin" / "qt.conf").write_text("[Paths]")
+    uninstall_qt(out, "6.9.9/gcc_64", ["qtsvg"])
+    assert not (qt / "lib" / "libsvg").exists()
+    # What is left counts as whole, for list-installed as for install-qt
+    assert installed_qt(out) == {"6.9.9/gcc_64": {"": True, "qtextra": True}}
+    uninstall_qt(out, "6.9.9/gcc_64", ["qtbase", "qtdoc"])
+    assert not qt.parent.exists()
+    assert records_of(tmp_path) == []
+
+
+def test_uninstall_qt_leaves_a_qt_that_did_not_come_from_aqt(monkeypatch, tmp_path):
+    qt = tmp_path / "out" / "6.9.9" / "gcc_64"
+    (qt / "mkspecs").mkdir(parents=True)
+    (qt / "mkspecs" / "qconfig.pri").write_bytes(b"from Qt's own installer")
+    install_archive(monkeypatch, tmp_path, "qtsvg-Linux", {"6.9.9/gcc_64/lib/libsvg": b"svg"})
+    uninstall_qt(str(tmp_path / "out"), "6.9.9/gcc_64", ["qtsvg"])
+    assert not (qt / "lib").exists()
+    assert (qt / "mkspecs" / "qconfig.pri").exists()
+
+
+def test_install_brings_back_only_the_archive_that_misses_a_file(monkeypatch, tmp_path):
+    out = tmp_path / "out"
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    packages = [
+        QtPackage(name, "base_url", f"online/qtsdkrepository/{name}.7z", f"{name}.7z", "", "", "", module=module)
+        for name, module in (("qtbase", ""), ("qtextra", "qtextra"), ("qtextra-qml", "qtextra"))
+    ]
+    downloaded: List[str] = []
+
+    def mock_download(url, archive, *args):
+        downloaded.append(archive.name)
+        shutil.copy(tmp_path / "made" / archive.name, archive)
+
+    monkeypatch.setattr("aqt.installer.downloadBinaryFile", mock_download)
+    run_installer(packages, str(out), None, False, tmp_path)
+    assert downloaded == []
+    (qt / "qml" / "Extra" / "deep" / "qmldir").unlink()
+    run_installer(packages, str(out), None, False, tmp_path)
+    assert downloaded == ["qtextra-qml.7z"]
+    assert (qt / "qml" / "Extra" / "deep" / "qmldir").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Making a link needs a right that a Windows user may lack")
+def test_a_link_that_leads_nowhere_is_there(monkeypatch, tmp_path):
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/lib/libtool": b"a tool"})
+    library = tmp_path / "out" / "6.9.9" / "gcc_64" / "lib" / "libtool"
+    library.unlink()
+    library.symlink_to("nowhere")
+    assert installed_qt(str(tmp_path / "out")) == {"6.9.9/gcc_64": {"": True}}
+
+
+def install_docs(monkeypatch, folder: Path) -> Path:
+    """Installs a Qt and the documentation of three modules, and returns the Qt's qt.conf"""
+    install_archive(monkeypatch, folder, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
+    for name, module in (("qtcore", ""), ("qtgui", ""), ("qtcharts", "qtcharts")):
+        install_archive(
+            monkeypatch,
+            folder,
+            f"{name}-documentation",
+            {f"{name}/{name}.html": b"<p>", f"{name}.qch": b"help"},
+            into="Docs/Qt-6.9.9",
+            qt_folder="",
+            module=module,
+        )
+    conf = folder / "out" / "6.9.9" / "gcc_64" / "bin" / "qt.conf"
+    conf.write_text("[Paths]\nPrefix=..\nDocumentation=../../Docs/Qt-6.9.9\n", "UTF-8")
+    return conf
+
+
+def test_cli_uninstalls_documentation(monkeypatch, tmp_path, capsys):
+    conf = install_docs(monkeypatch, tmp_path)
+    docs, out = tmp_path / "out" / "Docs", str(tmp_path / "out")
+    cli = Cli()
+    assert cli.run(["uninstall-doc", "6.9.9", "-O", out, "-m", "qtcore", "qtcharts", "qtnone"]) == 0
+    assert "qtnone is not recorded as installed" in capsys.readouterr().err
+    assert sorted(files_of(docs / "Qt-6.9.9")) == sorted([str(Path("qtgui", "qtgui.html")), "qtgui.qch"])
+    assert "Docs" in conf.read_text("UTF-8")
+    assert cli.run(["uninstall-doc", "6.9.8", "-O", out]) == 1
+    assert cli.run(["uninstall-doc", "6.9.9", "-O", out]) == 0
+    assert not docs.exists()
+    # Without documentation, the Qt points at its own folder again
+    assert conf.read_text("UTF-8") == "[Paths]\nPrefix=..\n"
+    assert cli.run(["list-installed", "-O", out]) == 0
+    assert capsys.readouterr().out == "6.9.9/gcc_64\n"
+    assert cli.run(["uninstall-doc", "6.9.9", "-O", out]) == 1
+
+
+def test_the_run_that_ends_a_stopped_removal_of_documentation_mends_qt_conf(monkeypatch, tmp_path):
+    conf = install_docs(monkeypatch, tmp_path)
+    with stopped_at(monkeypatch, "aqt.records._remove_file", 1):
+        uninstall_docs(str(tmp_path / "out"), "6.9.9")
+    # Any run that changes something there does, such as one that removes a module that is not there
+    assert Cli().run(["uninstall-qt", "gcc_64", "desktop", "6.9.9", "-O", str(tmp_path / "out"), "-m", "qtnone"]) == 0
+    assert not (tmp_path / "out" / "Docs").exists()
+    assert conf.read_text("UTF-8") == "[Paths]\nPrefix=..\n"
+
+
+def test_uninstalling_where_nothing_was_installed_leaves_nothing_behind(tmp_path):
+    assert Cli().run(["uninstall-qt", "gcc_64", "desktop", "6.9.9", "-O", str(tmp_path)]) == 1
+    assert Cli().run(["uninstall-doc", "6.9.9", "-O", str(tmp_path)]) == 1
+    assert Cli().run(["list-installed", "-O", str(tmp_path)]) == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def cli_that_installs_qtbase(monkeypatch) -> List[str]:
+    """Readies a mocked Qt 6.1.0 on the server, and returns the command that installs it"""
+    archive = plain_qt6base_archive("qt.qt6.610.win64_mingw81", "win64_mingw81")
+    archive.version, archive.arch_dir = "6.1.0", "mingw81_64"
+    mock_get_url, mock_download_archive = make_mock_geturl_download_archive(
+        standard_archives=[archive], standard_updates_url="windows_x86/desktop/qt6_610/Updates.xml"
+    )
+    monkeypatch.setattr("aqt.archives.getUrl", mock_get_url)
+    monkeypatch.setattr("aqt.helper.getUrl", mock_get_url)
+    monkeypatch.setattr("aqt.installer.downloadBinaryFile", mock_download_archive)
+    Settings.load_settings()
+    return "install-qt windows desktop 6.1.0 win64_mingw81".split()
+
+
+@pytest.mark.parametrize("stopped", ("aqt.installer._is_7zfile", "aqt.records.Record.finish", "aqt.updater.replace_file"))
+def test_cli_stopped_by_ctrl_c_clears_away_what_it_left(monkeypatch, tmp_path, capsys, stopped):
+    command = cli_that_installs_qtbase(monkeypatch)
+    out, archives = tmp_path / "out", tmp_path / "archives"
+    archives.mkdir()
+    unfinished = archives / "qtother.7z.1.aqt.part"
+    unfinished.write_bytes(b"half")
+    command += ["-O", str(out), "-d", str(archives)]
+
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(stopped, stop)
+        assert Cli().run(command) == 1
+    assert "keyboard interrupt" in capsys.readouterr().err
+    assert not unfinished.exists()
+    assert not list((out / ".aqtinstall").glob("*.part"))
+    if "updater" not in stopped:
+        assert [path.name for path in out.iterdir()] == [".aqtinstall"]
+        assert [path.name for path in (out / ".aqtinstall").iterdir()] == ["lock"]
+    # The same command then ends as if it had never been stopped
+    clean = tmp_path / "clean"
+    assert Cli().run(command) == 0
+    assert Cli().run([*command[:5], "-O", str(clean)]) == 0
+    assert files_of(out / "6.1.0") == {
+        file: content.replace(str(clean).encode(), str(out).encode()) for file, content in files_of(clean / "6.1.0").items()
+    }
+
+
+def test_the_program_clears_away_undisturbed_by_a_second_ctrl_c(monkeypatch, tmp_path, capsys):
+    command = [*cli_that_installs_qtbase(monkeypatch), "-O", str(tmp_path / "out")]
+    monkeypatch.setattr("sys.argv", ["aqt", *command])
+    pressed: List[int] = []
+
+    def press_and(real: Callable):
+        def pressed_first(*args):
+            pressed.append(1)
+            signal.raise_signal(signal.SIGINT)
+            return real(*args)
+
+        return pressed_first
+
+    monkeypatch.setattr("aqt.records.Record.finish", press_and(resolve_name("aqt.records.Record.finish")))
+    monkeypatch.setattr("aqt.records._clear_away", press_and(resolve_name("aqt.records._clear_away")))
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        assert aqt.main() == 1
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert len(pressed) == 2
+    assert "keyboard interrupt" in capsys.readouterr().err
+    assert [path.name for path in (tmp_path / "out").rglob("*")] == [".aqtinstall", "lock"]
+
+
+def test_cli_dry_run_takes_no_lock(monkeypatch, tmp_path):
+    command = cli_that_installs_qtbase(monkeypatch)
+    assert Cli().run([*command, "-O", str(tmp_path / "out"), "--dry-run"]) == 0
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not refuse files in a read-only folder")
+def test_cli_takes_archives_from_a_folder_it_cannot_write_to(monkeypatch, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("Nothing is refused to root")
+    command = [*cli_that_installs_qtbase(monkeypatch), "--keep", "-d", str(tmp_path / "archives")]
+    assert Cli().run([*command, "-O", str(tmp_path / "first")]) == 0
+    archive = next((tmp_path / "archives").glob("*.7z"))
+    digest = hashlib.sha256(archive.read_bytes()).digest()
+    monkeypatch.setattr("aqt.installer.get_hash", lambda *args, **kwargs: digest)
+    (tmp_path / "archives" / ".aqt.lock").unlink()
+    os.chmod(tmp_path / "archives", 0o555)
+    try:
+        assert Cli().run([*command, "-O", str(tmp_path / "second")]) == 0
+    finally:
+        os.chmod(tmp_path / "archives", 0o755)
+    assert files_of(tmp_path / "second" / "6.1.0")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not refuse files in a read-only folder")
+def test_cli_goes_on_in_a_read_only_folder_that_holds_everything(monkeypatch, tmp_path, capsys):
+    if os.geteuid() == 0:
+        pytest.skip("Nothing is refused to root")
+    out = tmp_path / "out"
+    command = [*cli_that_installs_qtbase(monkeypatch), "-O", str(out)]
+    assert Cli().run(command) == 0
+    before = files_of(out)
+    folders = [out, *(path for path in out.rglob("*") if path.is_dir())]
+    for folder in folders:
+        os.chmod(folder, 0o555)
+    try:
+        capsys.readouterr()
+        assert Cli().run(command) == 0
+        assert "Already installed: qtbase" in capsys.readouterr().err
+        assert Cli().run([*command, "-m", "qtnone"]) == 1
+    finally:
+        for folder in folders:
+            os.chmod(folder, 0o755)
+    assert files_of(out) == before
+
+
+def in_use(path: str, *args, **kwargs):
+    raise PermissionError(errno.EACCES, "Permission denied", path)
+
+
+def test_what_is_installed_after_a_failed_removal_of_the_whole_qt_stays(monkeypatch, tmp_path):
+    out = tmp_path / "out"
+    qt = install_qt_with_a_module(monkeypatch, tmp_path)
+    with monkeypatch.context() as patched, pytest.raises(DiskAccessNotPermitted):
+        patched.setattr("aqt.records._remove_folder", in_use)
+        uninstall_qt(str(out), "6.9.9/gcc_64")
+    qtbase = QtPackage(
+        "qtbase", "base_url", "online/qtsdkrepository/qtbase.7z", "qtbase.7z", "", "", "", qt_folder="6.9.9/gcc_64"
+    )
+    qtbase.archives_of_package = 1
+    monkeypatch.setattr(
+        "aqt.installer.downloadBinaryFile",
+        lambda url, archive, *args: shutil.copy(tmp_path / "made" / archive.name, archive),
+    )
+    run_installer([qtbase], str(out), None, False, tmp_path)
+    clear_away(tmp_path)
+    # The module goes, as was asked, and the Qt that was installed again stays, with what they share
+    assert installed_qt(str(out)) == {"6.9.9/gcc_64": {"": True}}
+    assert (qt / "lib" / "shared").exists() and not (qt / "lib" / "libextra").exists()
+
+
+@pytest.mark.parametrize("arguments", (["-m", "qtextra"], []))
+def test_cli_ends_a_stopped_removal_without_an_error(monkeypatch, tmp_path, arguments):
+    install_qt_with_a_module(monkeypatch, tmp_path)
+    command = ["uninstall-qt", "gcc_64", "desktop", "6.9.9", "-O", str(tmp_path / "out"), *arguments]
+    with monkeypatch.context() as patched:
+        real = resolve_name("aqt.records._remove_file" if arguments else "aqt.records._remove_folder")
+
+        def stop(path):
+            real(path)
+            raise KeyboardInterrupt
+
+        patched.setattr("aqt.records._remove_file" if arguments else "aqt.records._remove_folder", stop)
+        assert Cli().run(command) == 1
+    assert Cli().run(command) == 0
+    assert records_of(tmp_path) == (["qtbase.files", "qtbase.json"] if arguments else [])
+
+
+def test_cli_ends_a_stopped_removal_of_documentation_without_an_error(monkeypatch, tmp_path):
+    conf = install_docs(monkeypatch, tmp_path)
+    command = ["uninstall-doc", "6.9.9", "-O", str(tmp_path / "out")]
+    # Stopped with every file gone, as the first record goes: no Qt may name the documentation any more
+    with stopped_at(monkeypatch, "aqt.records.Record.forget", 1):
+        uninstall_docs(str(tmp_path / "out"), "6.9.9")
+    assert conf.read_text("UTF-8") == "[Paths]\nPrefix=..\n"
+    assert Cli().run(command) == 0
+    assert records_of(tmp_path) == ["qtbase.files", "qtbase.json"]
+
+
+def test_a_part_whose_install_was_stopped_does_not_keep_another_from_going(monkeypatch, tmp_path):
+    install_archive(monkeypatch, tmp_path, "qtbase-Linux", {"6.9.9/gcc_64/bin/tool": b"a tool"}, archives_of_package=2)
+    with stopped_at(monkeypatch, "aqt.records._write_whole", 2):  # Before the list of its files
+        install_archive(monkeypatch, tmp_path, "qtsvg-Linux", {"6.9.9/gcc_64/lib/libsvg": b"svg"}, archives_of_package=2)
+    assert Cli().run(["uninstall-qt", "gcc_64", "desktop", "6.9.9", "-O", str(tmp_path / "out"), "-m", "qtbase"]) == 0
+    assert records_of(tmp_path) == []
+
+
+def test_run_installer_keeps_other_runs_out_by_itself(monkeypatch, tmp_path):
+    held: List[bool] = []
+    monkeypatch.setattr(
+        "aqt.installer.installer",
+        lambda *args: held.extend([holds(lock_of(str(tmp_path / "out"))), holds(tmp_path / ".aqt.lock")]),
+    )
+    package = QtPackage("qtbase", "base_url", "online/qtsdkrepository/qtbase.7z", "qtbase.7z", "", "", "")
+    run_installer([package], str(tmp_path / "out"), None, True, tmp_path)
+    assert held == [True, True]
+    assert not holds(lock_of(str(tmp_path / "out")))
+
+
+@pytest.mark.parametrize("error", (errno.ENOSPC, errno.EDQUOT))
+def test_a_disk_too_full_for_any_file_is_named_as_such(monkeypatch, tmp_path, error):
+    def full(path, *args, **kwargs):
+        raise OSError(error, "No space left on device", str(path))
+
+    monkeypatch.setattr("aqt.lock.Path.mkdir", full)
+    package = QtPackage("qtbase", "base_url", "online/qtsdkrepository/qtbase.7z", "qtbase.7z", "", "", "")
+    with pytest.raises(OutOfDiskSpace, match="Insufficient disk space"):
+        with Cli()._folder_for_archives([package], str(tmp_path / "out"), None, False, False):
+            pytest.fail("Nothing is downloaded to a full disk")
+
+
+@pytest.mark.parametrize("names", (["qtextra"], ["qtsvg"], None))
+def test_uninstall_qt_frees_a_full_disk(monkeypatch, tmp_path, names):
+    out = str(tmp_path / "out")
+    for name in ("qtbase", "qtsvg"):
+        install_archive(
+            monkeypatch, tmp_path, f"{name}-Linux", {f"6.9.9/gcc_64/lib/{name}": b"a file"}, archives_of_package=2
+        )
+    install_archive(monkeypatch, tmp_path, "qtextra", EXTRA, module="qtextra")
+    removed: List[str] = []
+    write, remove_file, remove_folder = (
+        resolve_name(f"aqt.records.{name}") for name in ("_write_whole", "_remove_file", "_remove_folder")
+    )
+
+    def write_when_there_is_room(file, text):
+        if not removed:
+            raise OSError(errno.ENOSPC, "No space left on device", str(file))
+        write(file, text)
+
+    monkeypatch.setattr("aqt.records._write_whole", write_when_there_is_room)
+    monkeypatch.setattr("aqt.records._remove_file", lambda path: (removed.append(path), remove_file(path)))
+    monkeypatch.setattr("aqt.records._remove_folder", lambda path: (removed.append(path), remove_folder(path)))
+    uninstall_qt(out, "6.9.9/gcc_64", names)
+    parts = {"": True, "qtextra": True}
+    if names == ["qtextra"]:
+        del parts["qtextra"]
+    assert installed_qt(out) == ({"6.9.9/gcc_64": parts} if names else {})
+    assert not (
+        tmp_path / "out" / "6.9.9" / "gcc_64" / "lib" / (names or ["qtbase"])[0].replace("qtextra", "libextra")
+    ).exists()
+
+
+def test_a_qt_that_was_cut_off_does_not_count_as_whole_without_a_part(monkeypatch, tmp_path):
+    out = str(tmp_path / "out")
+
+    def install(name: str) -> None:
+        install_archive(
+            monkeypatch, tmp_path, f"{name}-Linux", {f"6.9.9/gcc_64/lib/{name}": b"a file"}, archives_of_package=4
+        )
+
+    def is_whole() -> bool:
+        return installed_qt(out)["6.9.9/gcc_64"][""]
+
+    for name in ("qtbase", "qtsvg", "qttools"):
+        install(name)
+    uninstall_qt(out, "6.9.9/gcc_64", ["qtsvg"])
+    assert not is_whole()
+    install("qtdoc")
+    assert is_whole()
+    # A part that comes back and goes again is counted once
+    install("qtsvg")
+    assert is_whole()
+    uninstall_qt(out, "6.9.9/gcc_64", ["qtsvg"])
+    uninstall_qt(out, "6.9.9/gcc_64", ["qtdoc"])
+    assert is_whole()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Making a link needs a right that a Windows user may lack")
+def test_uninstall_docs_says_when_the_documentation_lies_behind_a_link(monkeypatch, tmp_path):
+    install_docs(monkeypatch, tmp_path)
+    docs = tmp_path / "out" / "Docs"
+    docs.rename(tmp_path / "elsewhere")
+    docs.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(CliInputError) as error:
+        uninstall_docs(str(tmp_path / "out"), "6.9.9")
+    assert "lies behind a link" in str(error.value)
+    assert (tmp_path / "elsewhere" / "Qt-6.9.9" / "qtgui.qch").exists()
+    assert len(records_of(tmp_path)) == 8
+
+
+def test_the_root_of_a_drive_holds_its_files():
+    root = os.path.abspath(os.sep)
+    assert aqt.records._Within(root).holds(os.path.join(root, "a file"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The stand-in for 7z is a shell script")
+def test_an_outside_7z_that_fails_leaves_no_archive_marked_installed(monkeypatch, tmp_path):
+    out = tmp_path / "out"
+    package = install_archive(monkeypatch, tmp_path, "qtextra", EXTRA, module="qtextra")
+    (out / "6.9.9" / "gcc_64" / "lib" / "libextra").unlink()
+    sevenzip = tmp_path / "7z"
+    sevenzip.write_text(f"#!/bin/sh\necho half > {out}/6.9.9/gcc_64/lib/libextra\nexit $(cat {tmp_path}/code)\n")
+    sevenzip.chmod(0o755)
+    (tmp_path / "code").write_text("2")
+    with pytest.raises(ArchiveExtractionError):
+        run_installer([package], str(out), str(sevenzip), False, tmp_path)
+    assert installed_qt(str(out)) == {"6.9.9/gcc_64": {"qtextra": False}}
+    (tmp_path / "code").write_text("0")
+    run_installer([package], str(out), str(sevenzip), False, tmp_path)
+    assert installed_qt(str(out)) == {"6.9.9/gcc_64": {"qtextra": True}}
+
+
+@pytest.mark.parametrize("odd", (None, "many", [], {}, float("inf")))
+def test_a_record_with_an_odd_number_stops_nothing(monkeypatch, tmp_path, odd):
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/bin/tool": b"a tool"})
+    record = next((tmp_path / "out" / ".aqtinstall").glob("*.json"))
+    record.write_text(json.dumps({**json.loads(record.read_text()), "archives_of_package": odd, "taken_out": odd}))
+    assert Cli().run(["list-installed", "-O", str(tmp_path / "out")]) == 0
+
+
+def test_a_name_with_an_odd_line_end_is_one_file(monkeypatch, tmp_path):
+    install_archive(monkeypatch, tmp_path, "qtbase", {"6.9.9/gcc_64/lib/a\u2028b\x85c": b"a file"})
+    assert installed_qt(str(tmp_path / "out")) == {"6.9.9/gcc_64": {"": True}}

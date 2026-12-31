@@ -20,6 +20,7 @@
 # IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+import signal
 import sys
 from multiprocessing import freeze_support
 
@@ -33,8 +34,18 @@ from aqt.version import __version__
 __all__ = ["__version__"]
 
 
+def _interrupt_once(*_args) -> None:
+    """Stops the program at the first Ctrl+C and leaves the clean-up that follows alone. The
+    standalone program gets each Ctrl+C twice, since the process that starts it passes it on."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def main():
     # For Windows standalone binaries, this is a noop on all other environments.
     freeze_support()
+    # A shell starts a program in the background with Ctrl+C ignored
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, _interrupt_once)
     cli = Cli()
     return cli.run()

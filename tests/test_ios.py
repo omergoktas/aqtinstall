@@ -88,18 +88,26 @@ def test_ios_architecture_listing(monkeypatch):
 def test_ios_install_package_selection(ios_repository, mode):
     version, arch, xmls, base_name, addon_name, pdf_name = ios_repository
     modules = ["qt3d", "qtpdf"] if mode in ("modules", "no_base") else ["all"] if mode == "all" else []
-    archives = QtArchives(
-        "mac",
-        "ios",
-        str(version),
-        arch,
-        Settings.baseurl,
-        modules=modules,
-        all_extra=mode == "all",
-        is_include_base_package=mode != "no_base",
-        subarchives=["nonexistent"] if mode == "filtered_base" else None,
-    ).get_packages()
-    expected = {base_name} if mode == "base" else set() if mode == "filtered_base" else {base_name, addon_name, pdf_name}
+
+    def archives_of(subarchives=None):
+        return QtArchives(
+            "mac",
+            "ios",
+            str(version),
+            arch,
+            Settings.baseurl,
+            modules=modules,
+            all_extra=mode == "all",
+            is_include_base_package=mode != "no_base",
+            subarchives=subarchives,
+        ).get_packages()
+
+    if mode == "filtered_base":
+        with pytest.raises(CliInputError, match="has no archive named nonexistent"):
+            archives_of(["nonexistent"])
+        return
+    archives = archives_of()
+    expected = {base_name} if mode == "base" else {base_name, addon_name, pdf_name}
     if mode == "no_base":
         expected.remove(base_name)
     assert {p.pkg_update_name for p in archives} == expected

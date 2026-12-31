@@ -14,8 +14,8 @@ import pytest
 
 from aqt.exceptions import (
     AqtException,
+    ArchiveChecksumError,
     ArchiveConnectionError,
-    ArchiveDownloadError,
     ArchiveListError,
     CliInputError,
     EmptyMetadata,
@@ -456,7 +456,7 @@ def test_tool_modules(monkeypatch, host: str, target: str, tool_name: str):
 
         def _mock_fetch_http(self, rest_of_url, *args, **kwargs):
             if not rest_of_url.startswith("online/qtsdkrepository/mac_x64/ifw/"):
-                raise ArchiveDownloadError(f"No such file at {rest_of_url}")
+                raise FileNotOnServer(f"No such file at {rest_of_url}")
 
             tail = rest_of_url.removeprefix("online/qtsdkrepository/mac_x64/ifw/")
             _html = (Path(__file__).parent / "data" / "mac-desktop-tools_ifw.html").read_text("utf-8")
@@ -638,7 +638,7 @@ def test_list_missing_wasm_updates_for_windows(monkeypatch, capsys):
         elif rest_of_url.endswith("windows_x86/desktop/qt6_620/Updates.xml"):
             return (data_dir / "windows-620-update.xml").read_text("utf-8")
         else:
-            raise ArchiveDownloadError(f"No such file at {rest_of_url}")
+            raise FileNotOnServer(f"No such file at {rest_of_url}")
 
     monkeypatch.setattr(MetadataFactory, "fetch_http", _mock_fetch_http)
 
@@ -1067,10 +1067,12 @@ def test_show_list_empty(monkeypatch, capsys):
     "exception_class, error_msg, source",
     (
         (ArchiveConnectionError, "Failure to connect to some url", "aqt.metadata.getUrl"),
-        (ArchiveDownloadError, "Failure to download some xml file", "aqt.metadata.getUrl"),
+        (FileNotOnServer, "Failure to download some xml file", "aqt.metadata.getUrl"),
     ),
 )
 def test_show_list_bad_connection(monkeypatch, capsys, exception_class, error_msg, source):
+    monkeypatch.setattr(type(Settings), "backoff_factor", 0)
+
     def mock(*args, **kwargs):
         raise exception_class(error_msg)
 
@@ -1079,8 +1081,9 @@ def test_show_list_bad_connection(monkeypatch, capsys, exception_class, error_ms
     with pytest.raises(exception_class) as error:
         show_list(meta)
     assert error.type == exception_class
+    others = f"Nor did any of the {len(Settings.fallbacks)} other servers deliver it.\n"
     assert format(error.value) == (
-        f"{error_msg}\n"
+        f"{error_msg}\n{'' if exception_class is FileNotOnServer else others}"
         "==============================Suggested follow-up:==============================\n"
         "* Please use 'aqt list-qt mac desktop' to check that versions of qt exist within the spec '<5.9'."
     )
@@ -1090,6 +1093,8 @@ def test_show_list_bad_connection(monkeypatch, capsys, exception_class, error_ms
     "exception_class, error_msg, source", ((ArchiveConnectionError, "Failure to connect", "aqt.helper.getUrl"),)
 )
 def test_show_list_bad_connection_for_checksum(monkeypatch, capsys, exception_class, error_msg, source):
+    monkeypatch.setattr(type(Settings), "backoff_factor", 0)
+
     def mock(*args, **kwargs):
         raise exception_class(error_msg)
 
@@ -1102,8 +1107,8 @@ def test_show_list_bad_connection_for_checksum(monkeypatch, capsys, exception_cl
     sys.stderr.write(err)
 
     assert (
-        err == "ERROR   : Failed to download checksum for the file 'Updates.xml' from mirrors "
-        "'['https://download.qt.io']\n"
+        err == "ERROR   : Failed to download checksum for the file 'Updates.xml'\n"
+        "Failure to connect\n"
         "==============================Suggested follow-up:==============================\n"
         "* Check your internet connection\n"
         "* If this Qt version was released very recently, try again later: "
@@ -1200,13 +1205,28 @@ def test_fetch_http_ok(monkeypatch):
     assert MetadataFactory(mac_qt, base_url=base_url).fetch_http("some_url") == str(html_content)
 
 
+def test_fetch_http_asks_qts_own_server_whether_a_folder_is_missing(monkeypatch):
+    asked = []
+
+    def _mock(url, **kwargs):
+        asked.append(url)
+        if url.startswith("https://download.qt.io"):
+            raise FileNotOnServer("404")
+        raise ArchiveConnectionError("404")
+
+    monkeypatch.setattr("aqt.metadata.getUrl", _mock)
+    with pytest.raises(FileNotOnServer):
+        MetadataFactory(mac_qt, base_url="https://mirror.example.com").fetch_http("some_folder/", is_check_hash=False)
+    assert asked == ["https://mirror.example.com/some_folder/", "https://download.qt.io/some_folder/"]
+
+
 def test_fetch_http_failover(monkeypatch):
     urls_requested = set()
 
     def _mock(url, **kwargs):
         urls_requested.add(url)
         if len(urls_requested) <= 1:
-            raise ArchiveDownloadError()
+            raise ArchiveConnectionError()
         return "some_html_content"
 
     monkeypatch.setattr("aqt.metadata.get_hash", lambda *args, **kwargs: hashlib.sha256(b"some_html_content").hexdigest())
@@ -1220,16 +1240,17 @@ def test_fetch_http_failover(monkeypatch):
 @pytest.mark.parametrize(
     "exception_on_error, rest_of_url, expect_fallback",
     (
-        (ArchiveDownloadError, "some_url", True),
+        # A file that arrives broken may arrive whole from another server
+        (ArchiveChecksumError, "some_url", True),
         (ArchiveConnectionError, "some_url", True),
         # A folder that the server says it does not have is missing from every mirror too
         (FileNotOnServer, "some_folder/", False),
         # Any other answer, such as a 503, may be the server's own trouble
-        (ArchiveDownloadError, "some_folder/", True),
         (ArchiveConnectionError, "some_folder/", True),
     ),
 )
 def test_fetch_http_download_error(monkeypatch, exception_on_error, rest_of_url, expect_fallback):
+    monkeypatch.setattr(type(Settings), "backoff_factor", 0)
     urls_requested = set()
 
     def _mock(url, **kwargs):
@@ -1242,7 +1263,7 @@ def test_fetch_http_download_error(monkeypatch, exception_on_error, rest_of_url,
         MetadataFactory(mac_qt).fetch_http(rest_of_url, is_check_hash=not rest_of_url.endswith("/"))
     assert e.type == exception_on_error
 
-    assert len(urls_requested) == (2 if expect_fallback else 1)
+    assert len(urls_requested) == (1 + len(Settings.fallbacks) if expect_fallback else 1)
 
 
 @pytest.mark.parametrize(
@@ -1320,7 +1341,7 @@ def test_list_versioned_extensions(monkeypatch, long_listing, qt_version, missin
         assert is_versioned
         assert url == root + "/"
         if missing == "index":
-            raise ArchiveDownloadError("No directory listing")
+            raise FileNotOnServer("No directory listing")
         assert url == root + "/"
         folders = ["61400", "61500", "610", "61400", "61", "71400", "61400_backup", "6ab0", "main"]
         return "".join(f'<a href="{folder}/">{folder}/</a>' for folder in folders)
@@ -1335,7 +1356,7 @@ def test_list_versioned_extensions(monkeypatch, long_listing, qt_version, missin
         versioned = "/" in suffix
         assert versioned == is_versioned
         if (missing == "unversioned" and not versioned) or (missing == "versioned" and versioned):
-            raise ArchiveDownloadError("No architecture metadata")
+            raise FileNotOnServer("No architecture metadata")
         segment = suffix.split("/")[0] + "." if versioned else ""
         prefix = f"extensions.qtwebengine.{qt_digits}.{segment}"
         return {
@@ -1475,7 +1496,7 @@ def split_desktop_repository(monkeypatch):
     def fetch_http(self, url, is_check_hash=True):
         requested.append(url)
         if url not in pages:
-            raise ArchiveDownloadError(f"No such file: {url}")
+            raise FileNotOnServer(f"No such file: {url}")
         return pages[url]
 
     monkeypatch.setattr(MetadataFactory, "fetch_http", fetch_http)
@@ -1514,7 +1535,7 @@ def test_list_modules_when_split_repositories_cannot_be_listed(monkeypatch, spli
     warnings: List[str] = []
     monkeypatch.setattr(logging.getLogger("aqt.metadata"), "warning", lambda message, *args: warnings.append(message))
     assert factory.fetch_modules(Version("6.12.1"), arch) == ["qtpositioning"]
-    assert len(warnings) == 1 and "cannot be listed" in warnings[0]
+    assert len(warnings) == 1 and "there is no such folder" in warnings[0]
 
 
 def test_list_src_doc_examples_in_split_repositories(monkeypatch):

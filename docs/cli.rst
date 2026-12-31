@@ -394,7 +394,9 @@ are described here:
 
 .. option:: --timeout <timeout(sec)>
 
-    The connection timeout, in seconds, for the download site. (default: 5 sec)
+    How many seconds a server may take to accept a connection, and may send nothing after that,
+    before the next server is asked. By default the ``connection_timeout`` and ``response_timeout`` of
+    the settings, 3.5 and 30 seconds.
 
 .. option:: --external, -E <7zip command>
 
@@ -428,7 +430,8 @@ are described here:
 
 .. option:: --archive-dest <path>
 
-    Set the destination path for downloaded archives (temp directory by default).
+    Set the destination path for downloaded archives. By default, they go to a temporary
+    directory in the ``.aqtinstall`` folder of the output directory.
     All downloaded archives will be automatically deleted unless you have
     specified the ``--keep`` option above, or ``aqt`` crashes.
 
@@ -484,8 +487,8 @@ are described here:
     [Advanced] Specify subset of archives to **limit** installed archives.
     It will only affect the base Qt installation and the ``debug_info`` module, and for
     ``install-src`` also the sources of modules Qt 6.12.1 and newer keep in separate repositories.
-    ``install-qt`` warns about names the build has no archive for and installs the others, so one
-    list can serve several systems; ``install-doc`` stops on such a name.
+    A name that no archive has ends the command before anything is downloaded, with the names there
+    are. They differ by system: Linux has an ``icu``, for example, and macOS has none.
     This is advanced option and not recommended to use for general usage.
     Main purpose is speed up CI/CD process by limiting installed modules.
     It can cause broken installation of Qt SDK.
@@ -651,8 +654,14 @@ See `common options`_.
 
 A run passes over every archive that an earlier run installed into the same output
 directory, so a run that was cut off goes on where it stopped, and a run that names one
-module more downloads that module alone. aqt keeps its records of what it installed in the
-``.aqtinstall`` folder of the output directory.
+module more downloads that module alone. An archive that misses one of its files is
+installed again. aqt keeps its records of what it installed in the ``.aqtinstall`` folder of
+the output directory.
+
+One run at a time works in an output directory, and one in an ``--archive-dest`` directory. A
+second one waits for the first to finish and says so. The files ``.aqtinstall/lock`` and
+``.aqt.lock`` serve for that and stay there. What a run that was stopped left unfinished is
+cleared away by the next run in that directory.
 
 
 .. _uninstall-qt command:
@@ -670,7 +679,7 @@ uninstall-qt command
         [-m | --modules <module> [<module>...]]
         (<host> <target> <Qt version> [<arch>] | <folder> <target> <Qt version>)
 
-Remove a Qt that aqt installed, or only some of its add-on modules. The host, target,
+Remove a Qt that aqt installed, or only some of its parts. The host, target,
 version and architecture are the ones the Qt was installed with. In place of the host and
 the architecture, the Qt's folder may be given, as ``list-installed`` prints it after the
 version, such as ``gcc_arm64`` for ``6.12.0/gcc_arm64``, and as the :ref:`install-qt
@@ -678,10 +687,10 @@ command <qt installation command>` describes it.
 
 .. option:: --modules, -m <module> [<module>...]
 
-    Remove only these add-on modules, and leave the rest of the Qt as it is. Each
-    module goes file by file, from the list of its files that aqt kept when it installed
-    the module, together with the folders this leaves empty. Without this option, the
-    whole Qt goes.
+    Remove only these add-on modules, or parts of Qt itself such as ``qtsvg``, and leave
+    the rest of the Qt as it is. Each goes file by file, from the list of its files that aqt
+    kept when it installed it, together with the folders this leaves empty. When the last
+    part of Qt itself goes, or without this option, the whole Qt does.
 
 .. option:: --outputdir, -O <Output Directory>
 
@@ -695,6 +704,41 @@ Qt's own installer, is refused. Nothing is asked of a server.
     $ aqt install-qt linux desktop 6.12.0 linux_gcc_64 -m qtmultimedia qtshadertools -O ~/Qt
     $ aqt uninstall-qt linux desktop 6.12.0 linux_gcc_64 -m qtmultimedia -O ~/Qt
     $ aqt uninstall-qt gcc_64 desktop 6.12.0 -O ~/Qt
+
+
+.. _uninstall-doc command:
+
+uninstall-doc command
+~~~~~~~~~~~~~~~~~~~~~
+
+.. program:: uninstall-doc
+
+.. code-block:: bash
+
+    aqt uninstall-doc
+        [-h | --help]
+        [-O | --outputdir <directory>]
+        [-m | --modules <module> [<module>...]]
+        <Qt version>
+
+Remove the documentation of a Qt version that :ref:`install-doc <install-doc command>`
+installed, or only that of some modules.
+
+.. option:: --modules, -m <module> [<module>...]
+
+    Remove only the documentation of these modules, Qt's own such as ``qtcore`` and add-ons
+    such as ``qtcharts`` alike. Without this option, all of it goes.
+
+.. option:: --outputdir, -O <Output Directory>
+
+    The output directory the documentation was installed into. The default is the current
+    directory.
+
+.. code-block:: console
+
+    $ aqt install-doc linux 6.12.0 -m qtcharts -O ~/Qt
+    $ aqt uninstall-doc 6.12.0 -m qtcharts -O ~/Qt
+    $ aqt uninstall-doc 6.12.0 -O ~/Qt
 
 
 .. _list-installed command:

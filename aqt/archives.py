@@ -38,11 +38,11 @@ from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 
 from aqt.exceptions import (
-    ArchiveConnectionError,
-    ArchiveDownloadError,
     ArchiveListError,
     ChecksumDownloadFailure,
+    ChecksumNotOnServer,
     CliInputError,
+    FileNotOnServer,
     MissingChecksumError,
     NoPackageFound,
 )
@@ -303,9 +303,11 @@ class QtArchives:
         self.is_include_base_package: bool = is_include_base_package
         self.timeout = timeout
         self._extension_versions = self._validate_extension_requests()
+        # The names that --archives may take
+        self._archives_to_choose_from: Set[str] = set()
         try:
             self._get_archives()
-        except ArchiveDownloadError as e:
+        except FileNotOnServer as e:
             self.handle_missing_updates_xml(e)
 
     def _validate_extension_requests(self) -> Dict[str, str]:
@@ -336,7 +338,7 @@ class QtArchives:
         self.mod_list.difference_update(versions)
         return versions
 
-    def handle_missing_updates_xml(self, e: ArchiveDownloadError):
+    def handle_missing_updates_xml(self, e: FileNotOnServer):
         msg = f"Failed to locate XML data for Qt version '{self.version}'."
         help_msg = f"Please use 'aqt list-qt {self.os_name} {self.target}' to show versions available."
         raise ArchiveListError(msg, suggested_action=[help_msg]) from e
@@ -426,26 +428,22 @@ class QtArchives:
         else:
             name = f"qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
         self._get_archives_base(name)
-        self._warn_on_unknown_archives()
 
-    def _warn_on_unknown_archives(self) -> None:
-        """Warns about names in `--archives` that no archive of this Qt has. Qt's archives differ by
-        system, such as icu, which Linux has and macOS does not, so one list may serve them all."""
+    def _check_archives_asked_for(self) -> None:
+        """Stops at a name in `--archives` that no archive of this Qt has, before anything is downloaded."""
         if not self.subarchives or not self.is_include_base_package:
             return
-        found = {
-            package.name
-            for package in self.archives
-            if self.should_filter_archives(effective_package_name(package.pkg_update_name))
-        }
         # install-qt adds the names of --modules to --archives
         modules = {module.split("@", 1)[0] for module in self.mod_list}
-        unknown = [archive for archive in dict.fromkeys(self.subarchives) if archive not in found | modules]
+        unknown = [name for name in dict.fromkeys(self.subarchives) if name not in self._archives_to_choose_from | modules]
         if unknown:
-            self.logger.warning(
-                f"Qt {self.version} for {self.os_name} {self.target} {self.arch} has no archive named "
-                f"{', '.join(unknown)}, so --archives skips {'it' if len(unknown) == 1 else 'them'}."
+            raise CliInputError(
+                f"{self._what_is_asked_for()} has no archive named {', '.join(unknown)}. "
+                f"Its archives are: {', '.join(sorted(self._archives_to_choose_from))}."
             )
+
+    def _what_is_asked_for(self) -> str:
+        return f"Qt {self.version} for {self.os_name} {self.target} {self.arch}"
 
     def _resolve_os_segment(self) -> str:
         """Return the OS segment used in the repository path.
@@ -487,6 +485,7 @@ class QtArchives:
             self._parse_update_xml(update_xml.target_folder, update_xml.xml_text, target_packages)
         self._parse_split_module_repos(os_target_folder, os_segment, target_packages)
         self._check_all_found(target_packages)
+        self._check_archives_asked_for()
 
     def _needs_split_module_repos(self, target_packages: ModuleToPackage) -> bool:
         """Tells whether the repositories that Qt's server keeps beside the main one for the modules
@@ -507,10 +506,8 @@ class QtArchives:
         metadata = MetadataFactory(ArchiveId("qt", host, self.target), base_url=self.base)
         try:
             repos = metadata.fetch_split_module_repos(os_target_folder)
-        except (ArchiveDownloadError, ArchiveConnectionError) as e:
-            self.logger.warning(
-                f"Skipping the modules Qt keeps beside '{os_target_folder}': the folder cannot be listed. {e}"
-            )
+        except FileNotOnServer as e:
+            self.logger.warning(f"Skipping the modules Qt keeps beside '{os_target_folder}': there is no such folder. {e}")
             return
         asked_for = {module.split(".", 1)[0].split("@", 1)[0] for module in target_packages.get_modules()}
         for module, repo in sorted(repos.items(), key=lambda item: item[0] not in asked_for):
@@ -551,8 +548,8 @@ class QtArchives:
     def _collect_extension_update_xmls(self, os_segment: str) -> List[UpdateXmls]:
         """Collect UpdateXmls entries for known extensions for Qt >= 6.8.
 
-        This function is resilient to missing extensions and can be easily
-        extended by adding new names to the extensions list.
+        An extension that Qt's server says it does not have is left out. A server that fails is an
+        error, so that no extension is missing without a word.
         """
         results: List[UpdateXmls] = []
         arch = self._compute_extension_arch(os_segment)
@@ -570,7 +567,7 @@ class QtArchives:
                     metadata = MetadataFactory(ArchiveId("qt", host, self.target), base_url=self.base)
                     try:
                         versions = metadata.fetch_extension_versions(self.version, ext)
-                    except (ChecksumDownloadFailure, ArchiveDownloadError):
+                    except FileNotOnServer:
                         versions = {}
                     if not versions:
                         if explicitly_requested:
@@ -587,35 +584,33 @@ class QtArchives:
                 root = posixpath.join(root, self._extension_versions[ext])
             extensions_target_folder = posixpath.join(root, arch)
             extensions_xml_url = posixpath.join(extensions_target_folder, "Updates.xml")
-            try:
-                extensions_xml_text = self._download_update_xml(extensions_xml_url, True)
-            except ArchiveDownloadError:
-                # In case _download_update_xml failed to get the url because of no extension.
-                continue
-            else:
-                if extensions_xml_text:
-                    self.logger.info("Found extension {}".format(ext))
-                    results.append(UpdateXmls(extensions_target_folder, extensions_xml_text))
+            extensions_xml_text = self._download_update_xml(extensions_xml_url, True)
+            if extensions_xml_text:  # Not every platform has every extension
+                self.logger.info("Found extension {}".format(ext))
+                results.append(UpdateXmls(extensions_target_folder, extensions_xml_text))
         return results
 
     def _download_update_xml(self, update_xml_path: str, silent: bool = False) -> Optional[str]:
         """
         Downloads an Updates.xml and checks it against the checksum on Qt's server. With `silent`,
-        a file that does not exist gives None instead of an ArchiveDownloadError.
+        a file that does not exist gives None instead of a FileNotOnServer.
         """
         url = posixpath.join(self.base, update_xml_path)
-        if Settings.ignore_hash:
-            return getUrl(url, self.timeout, None)
         try:
-            xml_hash = get_hash(update_xml_path, Settings.hash_algorithm, self.timeout)
-        except ChecksumDownloadFailure as e:
+            if Settings.ignore_hash:
+                return getUrl(url, self.timeout, None)
+            return getUrl(url, self.timeout, get_hash(update_xml_path, Settings.hash_algorithm, self.timeout))
+        except FileNotOnServer as e:
+            if not isinstance(e, ChecksumNotOnServer):
+                if silent:
+                    return None
+                raise
             # Qt's server gives no checksum for a file that does not exist, such as the Updates.xml
-            # of a Qt version or an extension it never released, and none when the checksum cannot
-            # be reached. Downloading the file tells the two apart, and the file is used without a
-            # check only when --UNSAFE-allow-missing-hash asks for that.
+            # of a Qt version or an extension it never released, but also none for one that it has
+            # only just got. Asking for the file itself tells the two apart.
             try:
-                text = getUrl(url, self.timeout, None)
-            except ArchiveDownloadError:
+                text = getUrl(posixpath.join(Settings.trusted_mirrors[0], update_xml_path), self.timeout, None)
+            except FileNotOnServer:
                 if silent:
                     return None
                 raise
@@ -623,12 +618,15 @@ class QtArchives:
                 raise MissingChecksumError(
                     f"The checksum of the file '{update_xml_path}' could not be downloaded, so the file cannot be checked."
                 ) from e
-            self.logger.warning(
-                f"Using the file '{update_xml_path}' without a check: its checksum could not be downloaded, "
-                "and --UNSAFE-allow-missing-hash allows that."
-            )
-            return text
-        return getUrl(url, self.timeout, xml_hash)
+        except ChecksumDownloadFailure:
+            if not Settings.allow_missing_hash:
+                raise
+            text = getUrl(url, self.timeout, None)
+        self.logger.warning(
+            f"Using the file '{update_xml_path}' without a check: its checksum could not be downloaded, "
+            "and --UNSAFE-allow-missing-hash allows that."
+        )
+        return text
 
     def _parse_update_xml(
         self,
@@ -652,17 +650,17 @@ class QtArchives:
             module = self._module_of(packageupdate, target_packages)
             if not take_all:
                 target_packages.remove_module_for_package(packageupdate.effective_name)
-            should_filter_archives: bool = bool(self.subarchives) and self.should_filter_archives(
-                packageupdate.effective_name
-            )
+            may_choose_archives: bool = self.should_filter_archives(packageupdate.effective_name)
 
             archives_of_package: List[QtPackage] = []
             for archive, archive_install_path in zip_longest(
                 packageupdate.downloadable_archives, packageupdate.archive_install_paths, fillvalue=""
             ):
                 archive_name = archive.split("-", maxsplit=1)[0]
-                if should_filter_archives and self.subarchives is not None and archive_name not in self.subarchives:
-                    continue
+                if may_choose_archives:
+                    self._archives_to_choose_from.add(archive_name)
+                    if self.subarchives and archive_name not in self.subarchives:
+                        continue
                 archive_path = posixpath.join(
                     # online/qtsdkrepository/linux_x64/desktop/qt5_5150/
                     os_target_folder,
@@ -837,14 +835,10 @@ class SrcDocExamplesArchives(QtArchives):
     def _get_archives(self):
         name = f"qt{self.version.major}_{self._version_str()}{self._arch_ext()}"
         self._get_archives_base(name)
-        if self.flavor == "doc" and self.subarchives and self.is_include_base_package:
-            found = {package.name for package in self.archives if not package.module}
-            unknown = [archive for archive in self.subarchives if archive not in found]
-            if unknown:
-                raise CliInputError(
-                    f"The documentation of Qt {self.version} has no archive named {', '.join(unknown)}.",
-                    suggested_action=[f"Please use 'aqt list-doc {self.os_name} {self.version}' to show its archives."],
-                )
+
+    def _what_is_asked_for(self) -> str:
+        what = {"doc": "The documentation", "src": "The source", "examples": "The examples"}[self.flavor]
+        return f"{what} of Qt {self.version}"
 
     def help_msg(self, missing_modules: Optional[List[str]] = None) -> List[str]:
         _missing_modules: List[str] = missing_modules or []
@@ -890,7 +884,7 @@ class ToolArchives(QtArchives):
     def __str__(self):
         return f"ToolArchives(tool_name={self.tool_name}, version={self.version}, arch={self.arch})"
 
-    def handle_missing_updates_xml(self, e: ArchiveDownloadError):
+    def handle_missing_updates_xml(self, e: FileNotOnServer):
         msg = f"Failed to locate XML data for the tool '{self.tool_name}'."
         help_msg = f"Please use 'aqt list-tool {self.os_name} {self.target}' to show tools available."
         raise ArchiveListError(msg, suggested_action=[help_msg]) from e
@@ -902,7 +896,7 @@ class ToolArchives(QtArchives):
         update_xml_url = posixpath.join(os_target_folder, "Updates.xml")
         try:
             update_xml_text = self._download_update_xml(update_xml_url)
-        except ArchiveDownloadError as e:
+        except FileNotOnServer as e:
             if self.tool_name == "tools_ifw":
                 message = f"The package '{self.tool_name}' contains no downloadable archives for variant '{self.arch}'!"
                 raise NoPackageFound(message, suggested_action=self.help_msg()) from e
@@ -1039,7 +1033,7 @@ class QtCreatorArchives:
             found: List[Version] = []
             try:
                 series_html = getUrl(url, timeout)
-            except ArchiveDownloadError:
+            except FileNotOnServer:
                 return found
             for entry in cls._list_subdirs(series_html):
                 if re.fullmatch(r"\d+\.\d+\.\d+", entry):
@@ -1062,7 +1056,7 @@ class QtCreatorArchives:
             url = posixpath.join(self.base, rel_dir) + "/"
             try:
                 html = getUrl(url, self.timeout)
-            except ArchiveDownloadError:
+            except FileNotOnServer:
                 continue
             soup = BeautifulSoup(html, "html.parser")
             available = {
