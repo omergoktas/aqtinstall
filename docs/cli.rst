@@ -42,6 +42,7 @@ list-qt command
 
     aqt list-qt [-h | --help]
                 [-c | --config]
+                <host> [<target>]
                 [--spec <specification>]
                 [--modules      (<Qt version> | latest) <architecture> |
                  --long-modules (<Qt version> | latest) <architecture> |
@@ -49,13 +50,26 @@ list-qt command
                  --archives     (<Qt version> | latest) architecture [modules...]
                  --latest-version]
                 [--use-official-installer [<email> <password>]]
-                <host> [<target>]
+
+    aqt list-qt <folder> <target>
+                (--modules <Qt version> | --long-modules <Qt version> | --archives <Qt version> [modules...])
 
 List available versions of Qt, targets, modules, and architectures.
 
 .. describe:: host
 
-    linux, linux_arm64, windows, mac or all_os for Qt 6.7+
+    linux, linux_arm64, windows, windows_arm64, mac or all_os for Qt 6.7+
+
+.. describe:: folder
+
+    The folder of a Qt build, such as ``gcc_arm64``, in place of the host and the architecture,
+    as the :ref:`install-qt command <qt installation command>` takes it. For example, these two
+    commands print the same modules:
+
+    .. code-block:: console
+
+        $ aqt list-qt gcc_arm64 desktop --modules 6.12.1
+        $ aqt list-qt linux_arm64 desktop --modules 6.12.1 linux_gcc_arm64
 
 .. describe:: target
 

@@ -37,8 +37,8 @@ with only_run_in(Path(sys.argv[1])):
 """
 
 
-@pytest.fixture(autouse=True)
-def log_to_stderr(capsys):
+def log_to_stderr():
+    """Not a fixture, since pytest gives a test another stderr than its fixtures"""
     Settings.load_settings()
     setup_logging()
 
@@ -56,13 +56,15 @@ def another_run_that_holds(file: Path):
 
 
 def test_a_second_run_waits_for_the_first_and_says_so(tmp_path, capsys):
+    log_to_stderr()
     file = tmp_path / "lock"
     with another_run_that_holds(file) as other:
         start = time.monotonic()
         Timer(0.5, other.stdin.close).start()
         with only_run_in(file):
             assert time.monotonic() - start > 0.4
-    assert f"Waiting for another aqt to finish, which holds {os.path.realpath(file)}" in capsys.readouterr().err
+    waiting = f"INFO    : Waiting for another aqt to finish, which holds {os.path.realpath(file)}"
+    assert capsys.readouterr().err.splitlines() == [waiting]
 
 
 def test_the_lock_of_a_killed_run_is_free(tmp_path):
@@ -89,6 +91,8 @@ def test_a_lock_is_taken_once_in_a_process_and_its_file_stays(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Every file system of Windows knows its locks")
 def test_a_file_system_without_locks_is_used_all_the_same(monkeypatch, tmp_path, capsys):
+    log_to_stderr()
+
     def no_locks(*args):
         raise OSError(errno.ENOTSUP, "Operation not supported")
 
@@ -97,7 +101,7 @@ def test_a_file_system_without_locks_is_used_all_the_same(monkeypatch, tmp_path,
     with only_run_in(file):
         with only_run_in(file):
             assert not holds(file)
-    assert capsys.readouterr().err.count("No lock could be taken") == 1
+    assert capsys.readouterr().err.count("WARNING : No lock could be taken") == 1
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows does not refuse files in a read-only folder")
@@ -126,13 +130,16 @@ def test_a_program_that_outlives_a_killed_run_holds_its_lock(tmp_path):
 @pytest.mark.parametrize("error", (errno.ENOSPC, errno.EDQUOT))
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows locks a file by opening it")
 def test_a_disk_too_full_for_a_lock_does_not_stop_a_run(monkeypatch, tmp_path, capsys, error):
+    log_to_stderr()
+
     def full(*args):
         raise OSError(error, "No space left on device")
 
     monkeypatch.setattr("aqt.lock.os.open", full)
     with only_run_in(tmp_path / "lock"):
         assert not holds(tmp_path / "lock")
-    assert "No space left on device" in capsys.readouterr().err
+    warning = f"WARNING : No lock could be taken in {tmp_path} (No space left on device)"
+    assert capsys.readouterr().err.startswith(warning)
 
 
 def test_another_thread_of_the_process_waits_too(tmp_path):

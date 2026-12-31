@@ -938,17 +938,31 @@ class Cli:
             self._warn_on_deprecated_parameter("extension", args.extension)
             self.logger.warning("The '--extension' flag will be ignored.")
 
+        # A version and an architecture, and after them the modules that `--archives` may name
+        query = args.modules or args.long_modules or args.archives
+        if args.host not in Cli.HOSTS:
+            if not args.target or not query:
+                raise CliInputError(
+                    f"'{args.host}' is not a host ({', '.join(Cli.HOSTS)}). The folder of a Qt build in its place "
+                    "needs a target, and `--modules`, `--long-modules` or `--archives` with a version."
+                )
+            args.host, arch = Cli._host_and_arch(args.host, args.target, query[0], None)
+            query.insert(1, cast(str, arch))
+        if (args.modules or args.long_modules) and len(query) != 2:
+            raise CliInputError(
+                "`--modules` and `--long-modules` take a version and an architecture, such as 6.12.1 clang_64, "
+                "or a version alone when a folder is given in place of the host."
+            )
+
         if not args.target:
             print(" ".join(ArchiveId.TARGETS_FOR_HOST[args.host]))
             return
         if args.target not in ArchiveId.TARGETS_FOR_HOST[args.host]:
             raise CliInputError("'{0.target}' is not a valid target for host '{0.host}'".format(args))
         if args.modules:
-            assert len(args.modules) == 2, "broken argument parser for list-qt"
             modules_query = MetadataFactory.ModulesQuery(args.modules[0], args.modules[1])
             modules_ver, is_long = args.modules[0], False
         elif args.long_modules:
-            assert args.long_modules and len(args.long_modules) == 2, "broken argument parser for list-qt"
             modules_query = MetadataFactory.ModulesQuery(args.long_modules[0], args.long_modules[1])
             modules_ver, is_long = args.long_modules[0], True
         else:
@@ -1565,12 +1579,15 @@ class Cli:
             "$ aqt list-qt mac desktop --archives 5.14.0 clang_64 debug_info  # list archives in debug_info "
             "module\n"
             "$ aqt list-qt all_os wasm --arch 6.8.1                           # print architectures for Qt WASM "
-            "6.8.1\n",
+            "6.8.1\n"
+            "$ aqt list-qt gcc_arm64 desktop --modules 6.12.1                 # print modules for the Qt 6.12.1 in the "
+            "folder gcc_arm64\n",
         )
         list_parser.add_argument(
             "host",
-            choices=["linux", "linux_arm64", "mac", "windows", "windows_arm64", "all_os"],
-            help="host os name",
+            metavar="(HOST | FOLDER)",
+            help=f"host os name: {', '.join(Cli.HOSTS)}; or the folder of a Qt build, such as gcc_arm64, "
+            "in place of the host and the architecture, with --modules, --long-modules or --archives",
         )
         list_parser.add_argument(
             "target",
@@ -1605,7 +1622,7 @@ class Cli:
         output_modifier_exclusive_group.add_argument(
             "--modules",
             type=str,
-            nargs=2,
+            nargs="+",
             metavar=("(VERSION | latest)", "ARCHITECTURE"),
             help='First arg: Qt version in the format of "5.X.Y", or the keyword "latest". '
             'Second arg: an architecture, which may be printed with the "--arch" flag. '
@@ -1614,7 +1631,7 @@ class Cli:
         output_modifier_exclusive_group.add_argument(
             "--long-modules",
             type=str,
-            nargs=2,
+            nargs="+",
             metavar=("(VERSION | latest)", "ARCHITECTURE"),
             help='First arg: Qt version in the format of "5.X.Y", or the keyword "latest". '
             'Second arg: an architecture, which may be printed with the "--arch" flag. '

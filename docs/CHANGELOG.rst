@@ -22,6 +22,8 @@ Added
   only that of some modules, Qt's own such as ``qtcore`` and add-ons alike
 - ``uninstall-qt --modules`` also takes the parts of Qt itself, such as ``qtsvg``; with the last of
   them the whole Qt goes
+- ``list-qt`` takes the folder of a build in place of the host and the architecture, as
+  ``install-qt`` does: ``aqt list-qt gcc_arm64 desktop --modules 6.12.1``
 
 Changed
 -------
@@ -54,6 +56,8 @@ Changed
 - Patching writes each file in one step, so a stopped run leaves no file half written, and leaves a
   file alone that needs no change
 - An install that finds everything in place ends well in a folder that cannot be written to
+- ``--modules`` and ``--long-modules`` of ``list-qt`` stand behind the host and the target, as
+  ``--archives`` already had to
 
 Removed
 -------

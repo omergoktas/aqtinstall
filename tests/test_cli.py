@@ -574,9 +574,75 @@ def test_cli_install_qt_by_folder(monkeypatch, capsys, folder: str, target: str,
     assert asked == [expected, expected]
 
 
+@pytest.mark.parametrize("option", ("--modules", "--long-modules", "--archives"))
+@pytest.mark.parametrize(
+    "folder, target, host, arch",
+    (
+        ("macos", "desktop", "mac", "clang_64"),
+        ("gcc_arm64", "desktop", "linux_arm64", "linux_gcc_arm64"),
+        ("msvc2022_arm64", "desktop", "windows_arm64", "win64_msvc2022_arm64"),
+        ("android_x86_64", "android", "all_os", "android_x86_64"),
+        ("ios_device", "ios", "mac", "ios_device"),
+    ),
+)
+def test_cli_list_qt_by_folder(monkeypatch, option: str, folder: str, target: str, host: str, arch: str):
+    # The folder asks for the same list as the host and the architecture do
+    asked = []
+
+    def fetch(self, version, arch, *modules):
+        asked.append((str(self.archive_id), self.request_type, str(version), arch, *modules))
+        return ["qtcharts"]
+
+    for name in ("fetch_modules", "fetch_long_modules", "fetch_archives"):
+        monkeypatch.setattr(MetadataFactory, name, fetch)
+    assert Cli().run(["list-qt", folder, target, option, "6.12.0"]) == 0
+    assert Cli().run(["list-qt", host, target, option, "6.12.0", arch]) == 0
+    assert asked[0] == asked[1]
+    assert asked[0][0] == f"qt/{host}/{target}"
+    assert asked[0][3] == arch
+
+
+def test_cli_list_qt_archives_of_modules_by_folder(monkeypatch):
+    asked = []
+    monkeypatch.setattr(MetadataFactory, "fetch_archives", lambda self, *query: asked.append(query) or ["qtcharts"])
+    assert Cli().run(["list-qt", "gcc_64", "desktop", "--archives", "6.12.0", "qtcharts", "qt3d"]) == 0
+    assert asked == [(Version("6.12.0"), "linux_gcc_64", ["qtcharts", "qt3d"])]
+
+
 @pytest.mark.parametrize(
     "cmd, expect_msg",
     (
+        (
+            "list-qt gcc_arm64 desktop",
+            "'gcc_arm64' is not a host (linux, linux_arm64, mac, windows, windows_arm64, all_os). "
+            "The folder of a Qt build in its place needs a target, "
+            "and `--modules`, `--long-modules` or `--archives` with a version.",
+        ),
+        (
+            "list-qt gcc_arm64 --modules 6.12.0",
+            "'gcc_arm64' is not a host (linux, linux_arm64, mac, windows, windows_arm64, all_os). "
+            "The folder of a Qt build in its place needs a target, "
+            "and `--modules`, `--long-modules` or `--archives` with a version.",
+        ),
+        (
+            "list-qt gcc_arm64 desktop --modules 6.12.0 linux_gcc_arm64",
+            "`--modules` and `--long-modules` take a version and an architecture, such as 6.12.1 clang_64, "
+            "or a version alone when a folder is given in place of the host.",
+        ),
+        (
+            "list-qt mac desktop --long-modules 6.12.0",
+            "`--modules` and `--long-modules` take a version and an architecture, such as 6.12.1 clang_64, "
+            "or a version alone when a folder is given in place of the host.",
+        ),
+        (
+            "list-qt gcc_arm64 desktop --archives latest",
+            "A Qt folder belongs to one version of Qt, so give the version in full, such as 6.12.0, in place of 'latest'.",
+        ),
+        (
+            "list-qt gcc_arm64 android --archives 6.12.0",
+            "'gcc_arm64' is neither a host (linux, linux_arm64, mac, windows, windows_arm64, all_os) "
+            "nor the folder of a Qt 6.12.0 build for the target android.",
+        ),
         (
             "install-qt gcc_arm64 desktop 6.12.0 linux_gcc_arm64",
             "The Qt folder 'gcc_arm64' names the architecture already. "
