@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v5.0.0`_ (1, Jan. 2027)
+========================
+
 Added
 -----
 - ``uninstall-doc`` command, which removes the documentation of a Qt version that aqt installed, or
@@ -825,7 +828,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v4.6.0...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v5.0.0...HEAD
+.. _v5.0.0: https://github.com/omergoktas/aqtinstall/compare/v4.6.0...v5.0.0
 .. _v4.6.0: https://github.com/omergoktas/aqtinstall/compare/v4.5.2...v4.6.0
 .. _v4.5.2: https://github.com/omergoktas/aqtinstall/compare/v4.5.1...v4.5.2
 .. _v4.5.1: https://github.com/omergoktas/aqtinstall/compare/v4.5.0...v4.5.1
