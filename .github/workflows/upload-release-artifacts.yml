@@ -67,7 +67,7 @@ jobs:
           - platform: macos-amd64
             os: macos-15-intel
           - platform: macos-arm64
-            os: macos-15
+            os: macos-26
           - platform: windows-amd64
             os: windows-2025
           - platform: windows-arm64
