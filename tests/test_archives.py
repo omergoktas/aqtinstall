@@ -671,6 +671,39 @@ def test_install_versioned_extensions(monkeypatch, modules, all_extra, expected,
         )
 
 
+@pytest.mark.parametrize("module", ["qtpdf", "qtpdf@6.140.0", "qtsvg.debug_information"])
+def test_install_a_module_beside_archives(monkeypatch, module):
+    from aqt.metadata import QtRepoProperty
+
+    root = "online/qtsdkrepository/linux_arm64"
+    _FakeServer(
+        monkeypatch,
+        {
+            f"{root}/desktop/qt6_6121/qt6_6121/Updates.xml": _updates(
+                _package("qt.qt6.6121.linux_gcc_arm64", "qtbase-1.7z", "qtsvg-1.7z"),
+                _package("qt.qt6.6121.addons.qtsvg.debug_information.linux_gcc_arm64", "qtsvg-debug-1.7z"),
+            ),
+            f"{root}/extensions/qtpdf/6121/": _listing("61400"),
+            f"{root}/extensions/qtpdf/6121/61400/arm64/Updates.xml": _updates(
+                _package("extensions.qtpdf.6121.61400.linux_gcc_arm64", "qtpdf-1.7z")
+            ),
+        },
+    )
+    monkeypatch.setattr(QtRepoProperty, "known_extensions", lambda version: {"qtpdf": Version("6.12.0")})
+    # install-qt adds the names of --modules to --archives
+    archives = QtArchives(
+        "linux_arm64",
+        "desktop",
+        "6.12.1",
+        "linux_gcc_arm64",
+        Settings.baseurl,
+        subarchives=["qtbase", module],
+        modules=[module],
+    )
+    assert {package.module for package in archives.get_packages()} == {"", module.split("@")[0]}
+    assert {package.name for package in archives.get_packages() if not package.module} == {"qtbase"}
+
+
 @pytest.mark.parametrize("threshold", [None, Version("6.14.0")])
 @pytest.mark.parametrize("qualified", [False, True])
 def test_install_unversioned_extension(monkeypatch, threshold, qualified):

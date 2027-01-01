@@ -433,8 +433,8 @@ class QtArchives:
         """Stops at a name in `--archives` that no archive of this Qt has, before anything is downloaded."""
         if not self.subarchives or not self.is_include_base_package:
             return
-        # install-qt adds the names of --modules to --archives
-        modules = {module.split("@", 1)[0] for module in self.mod_list}
+        # install-qt adds the names of --modules to --archives, an extension's with the version asked for
+        modules = self.mod_list | {module.split("@", 1)[0] for module in self.mod_list}
         unknown = [name for name in dict.fromkeys(self.subarchives) if name not in self._archives_to_choose_from | modules]
         if unknown:
             raise CliInputError(
@@ -650,7 +650,10 @@ class QtArchives:
             module = self._module_of(packageupdate, target_packages)
             if not take_all:
                 target_packages.remove_module_for_package(packageupdate.effective_name)
-            may_choose_archives: bool = self.should_filter_archives(packageupdate.effective_name)
+            # --archives leaves out nothing that --modules names, such as qtcharts.debug_information
+            may_choose_archives: bool = self.should_filter_archives(packageupdate.effective_name) and (
+                module == "debug_info" or module not in self.mod_list
+            )
 
             archives_of_package: List[QtPackage] = []
             for archive, archive_install_path in zip_longest(

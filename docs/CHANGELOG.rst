@@ -13,6 +13,16 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+`v5.0.1`_ (1, Jan. 2027)
+========================
+
+Fixed
+-----
+- ``install-qt --archives`` takes an extension with its version in ``--modules`` again, such as
+  ``qtpdf@6.140.0``, which 5.0.0 called an unknown archive
+- ``install-qt --archives`` no longer leaves out the debug information of an add-on that ``--modules``
+  names, such as ``qtcharts.debug_information``, where the add-on itself is not named too
+
 `v5.0.0`_ (1, Jan. 2027)
 ========================
 
@@ -832,7 +842,8 @@ Security
 * Check Update.xml file with SHA256 hash (#493)
 
 
-.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v5.0.0...HEAD
+.. _Unreleased: https://github.com/omergoktas/aqtinstall/compare/v5.0.1...HEAD
+.. _v5.0.1: https://github.com/omergoktas/aqtinstall/compare/v5.0.0...v5.0.1
 .. _v5.0.0: https://github.com/omergoktas/aqtinstall/compare/v4.6.0...v5.0.0
 .. _v4.6.0: https://github.com/omergoktas/aqtinstall/compare/v4.5.2...v4.6.0
 .. _v4.5.2: https://github.com/omergoktas/aqtinstall/compare/v4.5.1...v4.5.2
